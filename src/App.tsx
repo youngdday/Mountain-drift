@@ -13,6 +13,7 @@ import {
   Play,
   SlidersHorizontal,
 } from 'lucide-react';
+import { SpeedInsights } from '@vercel/speed-insights/react';
 import { TrollveiEngine } from './game/engine';
 import type { AssistMode, CameraMode, HudSnapshot, MinimapPoint, RunResult, TransmissionMode } from './game/types';
 import { formatRaceTime, formatScore } from './game/format';
@@ -790,6 +791,9 @@ export default function App() {
         initialTab={leaderboardTab}
         highlightEntryId={highlightEntryId}
       />
+
+      {/* ================= VERCEL SPEED INSIGHTS ================= */}
+      <SpeedInsights />
     </div>
   );
 }
