@@ -1,0 +1,125 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 8 && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidNameKey(key) {
+      return key is string
+        && key.size() >= 2 && key.size() <= 24
+        && key.matches('^[a-z0-9_\\-]+$');
+    }
+
+    function isValidDisplayName(name) {
+      return name is string
+        && name.size() >= 2 && name.size() <= 24
+        && name.matches('^[a-zA-Z0-9_\\-]+( [a-zA-Z0-9_\\-]+)*$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function isValidDriverNameClaim(data, nameKey) {
+      return data.keys().hasAll(['nameKey', 'displayName', 'driverId', 'createdAt'])
+        && data.keys().hasOnly(['nameKey', 'displayName', 'driverId', 'createdAt'])
+        && isValidNameKey(data.nameKey)
+        && data.nameKey == nameKey
+        && isValidDisplayName(data.displayName)
+        && data.displayName.lower().replace(' ', '_') == data.nameKey
+        && isValidId(data.driverId)
+        && data.createdAt is timestamp
+        && data.createdAt == request.time;
+    }
+
+    function isValidDriverProfile(data, driverId) {
+      return data.keys().hasAll(['driverId', 'nameKey', 'displayName', 'createdAt'])
+        && data.keys().hasOnly(['driverId', 'nameKey', 'displayName', 'createdAt'])
+        && isValidId(data.driverId)
+        && data.driverId == driverId
+        && isValidNameKey(data.nameKey)
+        && isValidDisplayName(data.displayName)
+        && data.displayName.lower().replace(' ', '_') == data.nameKey
+        && data.createdAt is timestamp
+        && data.createdAt == request.time;
+    }
+
+    function isValidLeaderboardEntry(data) {
+      return data.keys().hasAll(['uid', 'nameKey', 'playerName', 'timeMs', 'driftScore', 'maxCombo', 'cleanRun', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'nameKey', 'playerName', 'timeMs', 'driftScore', 'maxCombo', 'cleanRun', 'createdAt'])
+        && isValidId(data.uid)
+        && isValidNameKey(data.nameKey)
+        && isValidDisplayName(data.playerName)
+        && data.playerName.lower().replace(' ', '_') == data.nameKey
+        && data.timeMs is int
+        && data.timeMs >= 15000 && data.timeMs <= 600000
+        && data.driftScore is int
+        && data.driftScore >= 0 && data.driftScore <= 500000
+        && data.maxCombo is int
+        && data.maxCombo >= 1 && data.maxCombo <= 20
+        && data.cleanRun is bool
+        && data.createdAt is timestamp
+        && data.createdAt == request.time;
+    }
+
+    // 1. Permanent first-come registry of unique driver names (case-insensitive via nameKey)
+    match /driverNames/{nameKey} {
+      allow get: if isValidNameKey(nameKey);
+      allow list: if false;
+
+      allow create: if isValidNameKey(nameKey)
+        && isValidDriverNameClaim(incoming(), nameKey)
+        && existsAfter(/databases/$(database)/documents/drivers/$(incoming().driverId))
+        && getAfter(/databases/$(database)/documents/drivers/$(incoming().driverId)).data.nameKey == nameKey
+        && getAfter(/databases/$(database)/documents/drivers/$(incoming().driverId)).data.displayName == incoming().displayName;
+
+      // Once claimed, a driver name is permanently locked and cannot be reassigned or released
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 2. Permanent binding of a driverId to its single claimed name (cannot rename once claimed)
+    match /drivers/{driverId} {
+      allow get: if isValidId(driverId);
+      allow list: if false;
+
+      allow create: if isValidId(driverId)
+        && isValidDriverProfile(incoming(), driverId)
+        && existsAfter(/databases/$(database)/documents/driverNames/$(incoming().nameKey))
+        && getAfter(/databases/$(database)/documents/driverNames/$(incoming().nameKey)).data.driverId == driverId
+        && getAfter(/databases/$(database)/documents/driverNames/$(incoming().nameKey)).data.displayName == incoming().displayName;
+
+      // Once set, a driver cannot change or delete their locked name
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 3. Public non-PII global leaderboard (immutable records, bound atomically to the owner's locked name)
+    match /leaderboard/{entryId} {
+      allow get: if isValidId(entryId);
+
+      // Single-field orderBy queries (timeMs asc, driftScore desc) run without composite indexes
+      allow list: if request.query.limit != null && request.query.limit <= 100;
+
+      allow create: if isValidId(entryId)
+        && isValidLeaderboardEntry(incoming())
+        && existsAfter(/databases/$(database)/documents/drivers/$(incoming().uid))
+        && existsAfter(/databases/$(database)/documents/driverNames/$(incoming().nameKey))
+        && getAfter(/databases/$(database)/documents/drivers/$(incoming().uid)).data.nameKey == incoming().nameKey
+        && getAfter(/databases/$(database)/documents/driverNames/$(incoming().nameKey)).data.driverId == incoming().uid
+        && getAfter(/databases/$(database)/documents/driverNames/$(incoming().nameKey)).data.displayName == incoming().playerName;
+
+      // Runs are immutable and cannot be altered or wiped without authentication
+      allow update: if false;
+      allow delete: if false;
+    }
+  }
+}

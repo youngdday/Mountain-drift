@@ -1,0 +1,6 @@
+{
+  "name": "Mountain Drift",
+  "description": "3D mountain drift game on wet sunset asphalt with a global leaderboard for fastest stage time and highest drift score.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

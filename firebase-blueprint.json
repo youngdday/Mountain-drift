@@ -1,0 +1,136 @@
+{
+  "entities": {
+    "DriverNameClaim": {
+      "title": "DriverNameClaim",
+      "description": "Permanent, case-insensitive reservation of a unique driver name (first-come, never changeable or deletable).",
+      "type": "object",
+      "properties": {
+        "nameKey": {
+          "type": "string",
+          "description": "Normalized lowercase unique key matching the document ID.",
+          "minLength": 2,
+          "maxLength": 24,
+          "pattern": "^[a-z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Formatted driver name displayed publicly on the leaderboard.",
+          "minLength": 2,
+          "maxLength": 24,
+          "pattern": "^[a-zA-Z0-9_\\-]+( [a-zA-Z0-9_\\-]+)*$"
+        },
+        "driverId": {
+          "type": "string",
+          "description": "Opaque persistent client driver ID that permanently owns this name.",
+          "minLength": 8,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the name was first claimed."
+        }
+      },
+      "required": ["nameKey", "displayName", "driverId", "createdAt"]
+    },
+    "DriverProfile": {
+      "title": "DriverProfile",
+      "description": "Immutable binding between a browser/device driverId and its single permanently locked name.",
+      "type": "object",
+      "properties": {
+        "driverId": {
+          "type": "string",
+          "description": "Opaque persistent client driver ID matching the document ID.",
+          "minLength": 8,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "nameKey": {
+          "type": "string",
+          "description": "Normalized unique key of the driver's locked name.",
+          "minLength": 2,
+          "maxLength": 24,
+          "pattern": "^[a-z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Driver's permanently locked display name.",
+          "minLength": 2,
+          "maxLength": 24,
+          "pattern": "^[a-zA-Z0-9_\\-]+( [a-zA-Z0-9_\\-]+)*$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        }
+      },
+      "required": ["driverId", "nameKey", "displayName", "createdAt"]
+    },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "A completed Mountain Drift stage run submitted to the shared global leaderboard (zero PII stored, no registration required).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Opaque driver ID that owns the claimed driver name.",
+          "minLength": 8,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "nameKey": {
+          "type": "string",
+          "description": "Normalized lowercase key of the claimed driver name.",
+          "minLength": 2,
+          "maxLength": 24,
+          "pattern": "^[a-z0-9_\\-]+$"
+        },
+        "playerName": {
+          "type": "string",
+          "description": "Locked driver nickname displayed on the public leaderboard.",
+          "minLength": 2,
+          "maxLength": 24,
+          "pattern": "^[a-zA-Z0-9_\\-]+( [a-zA-Z0-9_\\-]+)*$"
+        },
+        "timeMs": {
+          "type": "integer",
+          "description": "Total stage completion time in milliseconds (15s to 10m)."
+        },
+        "driftScore": {
+          "type": "integer",
+          "description": "Total accumulated drift points for the run."
+        },
+        "maxCombo": {
+          "type": "integer",
+          "description": "Highest drift combo multiplier achieved during the run."
+        },
+        "cleanRun": {
+          "type": "boolean",
+          "description": "True if the driver completed the stage without hitting a guardrail."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the run was submitted."
+        }
+      },
+      "required": ["uid", "nameKey", "playerName", "timeMs", "driftScore", "maxCombo", "cleanRun", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/driverNames/{nameKey}": {
+      "schema": { "$ref": "#/entities/DriverNameClaim" },
+      "description": "Immutable first-come registry guaranteeing unique, permanently locked driver names."
+    },
+    "/drivers/{driverId}": {
+      "schema": { "$ref": "#/entities/DriverProfile" },
+      "description": "Immutable binding preventing a driverId from changing its name after first claim."
+    },
+    "/leaderboard/{entryId}": {
+      "schema": { "$ref": "#/entities/LeaderboardEntry" },
+      "description": "Public shared leaderboard of completed Mountain Drift runs, writable without registration using a permanently locked driver name."
+    }
+  }
+}
