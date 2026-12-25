@@ -13,6 +13,7 @@ export interface RallyCarRig {
   headlightRight: THREE.SpotLight;
   headlightBeams: THREE.Mesh[];
   contactShadow: THREE.Mesh;
+  updateDriver: (steerAngle: number, slipRad: number, bodyRoll: number) => void;
   dispose: () => void;
 }
 
@@ -68,14 +69,15 @@ export function createRallyCar(textures: ProceduralTextures): RallyCarRig {
 
   const glassMat = track(
     new THREE.MeshPhysicalMaterial({
-      color: 0x0b131c,
-      metalness: 0.22,
-      roughness: 0.04,
+      color: 0x0e1a26,
+      metalness: 0.16,
+      roughness: 0.05,
       clearcoat: 1.0,
       clearcoatRoughness: 0.02,
       reflectivity: 1.0,
       transparent: true,
-      opacity: 0.9,
+      opacity: 0.34,
+      depthWrite: false,
     }),
   );
 
@@ -121,10 +123,20 @@ export function createRallyCar(textures: ProceduralTextures): RallyCarRig {
 
   const drlMat = track(
     new THREE.MeshStandardMaterial({
-      color: 0xf4f9ff,
-      emissive: 0xdbeeff,
+      color: 0xf4faff,
+      emissive: 0xe6f3ff,
+      emissiveIntensity: 3.85,
+      roughness: 0.06,
+      toneMapped: false,
+    }),
+  );
+
+  const laserAccentMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0x7dd3fc,
+      emissive: 0x0ea5e9,
       emissiveIntensity: 3.1,
-      roughness: 0.08,
+      roughness: 0.1,
       toneMapped: false,
     }),
   );
@@ -244,7 +256,225 @@ export function createRallyCar(textures: ProceduralTextures): RallyCarRig {
   const cabin = new THREE.Mesh(cabinGeo, glassMat);
   cabin.position.set(0, 0.87, 0.04);
   cabin.castShadow = true;
+  cabin.renderOrder = 2;
   body.add(cabin);
+
+  // 2b. Full RS6 Interior Cockpit + Animated Steering Wheel & Driver (clearly visible through tinted glass!)
+  const interiorMat = track(new THREE.MeshStandardMaterial({ color: 0x16191f, roughness: 0.88, metalness: 0.06 }));
+  const alcantaraMat = track(new THREE.MeshStandardMaterial({ color: 0x20252e, roughness: 0.94, metalness: 0.02 }));
+  const suitMat = track(new THREE.MeshStandardMaterial({ color: 0x2b313c, roughness: 0.82, metalness: 0.05 }));
+  const skinMat = track(new THREE.MeshStandardMaterial({ color: 0x11151b, roughness: 0.55, metalness: 0.2 })); // racing gloves
+  const helmetMat = track(
+    new THREE.MeshPhysicalMaterial({
+      color: 0xe8edf2,
+      roughness: 0.16,
+      metalness: 0.28,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.06,
+    }),
+  );
+  const visorMat = track(
+    new THREE.MeshPhysicalMaterial({
+      color: 0x0b1220,
+      roughness: 0.05,
+      metalness: 0.72,
+      clearcoat: 1.0,
+    }),
+  );
+  const dashGlowMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0x38bdf8,
+      emissive: 0x0ea5e9,
+      emissiveIntensity: 1.6,
+      roughness: 0.2,
+    }),
+  );
+
+  const interiorGroup = new THREE.Group();
+  body.add(interiorGroup);
+
+  // Solid cabin floor tub so nothing leaks through transparent windows
+  const floorTub = new THREE.Mesh(track(new THREE.BoxGeometry(1.48, 0.1, 2.35)), interiorMat);
+  floorTub.position.set(0, 0.72, 0.42);
+  interiorGroup.add(floorTub);
+
+  // Angled dashboard cowl + Virtual Cockpit digital cluster & central MMI screen
+  const dashCowl = new THREE.Mesh(track(new THREE.BoxGeometry(1.44, 0.22, 0.44)), alcantaraMat);
+  dashCowl.position.set(0, 0.9, -0.46);
+  dashCowl.rotation.x = 0.12;
+  interiorGroup.add(dashCowl);
+
+  const clusterScreen = new THREE.Mesh(track(new THREE.PlaneGeometry(0.32, 0.095)), dashGlowMat);
+  clusterScreen.position.set(-0.37, 0.985, -0.25);
+  clusterScreen.rotation.x = -0.22;
+  clusterScreen.rotation.y = Math.PI;
+  interiorGroup.add(clusterScreen);
+
+  const mmiScreen = new THREE.Mesh(track(new THREE.PlaneGeometry(0.24, 0.12)), dashGlowMat);
+  mmiScreen.position.set(0.0, 0.935, -0.24);
+  mmiScreen.rotation.x = -0.18;
+  mmiScreen.rotation.y = Math.PI;
+  interiorGroup.add(mmiScreen);
+
+  // Pair of sculpted RS Sport Bucket Seats with headrests & subtle red RS bolster strips
+  const seatBackGeo = track(new THREE.BoxGeometry(0.46, 0.56, 0.12));
+  const seatBolsterGeo = track(new THREE.BoxGeometry(0.08, 0.48, 0.18));
+  const headrestGeo = track(new THREE.BoxGeometry(0.22, 0.18, 0.1));
+  const rearBench = new THREE.Mesh(track(new THREE.BoxGeometry(1.32, 0.42, 0.14)), interiorMat);
+  rearBench.position.set(0, 0.94, 0.92);
+  rearBench.rotation.x = -0.22;
+  interiorGroup.add(rearBench);
+
+  for (const sx of [-0.37, 0.37]) {
+    const seat = new THREE.Group();
+    seat.position.set(sx, 0.89, 0.22);
+    seat.rotation.x = -0.16;
+    seat.add(new THREE.Mesh(seatBackGeo, interiorMat));
+    for (const bx of [-0.21, 0.21]) {
+      const bolster = new THREE.Mesh(seatBolsterGeo, alcantaraMat);
+      bolster.position.set(bx, -0.02, -0.06);
+      seat.add(bolster);
+    }
+    const hr = new THREE.Mesh(headrestGeo, caliperMat);
+    hr.position.set(0, 0.31, 0.01);
+    seat.add(hr);
+    interiorGroup.add(seat);
+  }
+
+  // Animated Flat-Bottom RS Steering Wheel Assembly (left-hand drive: x = -0.37)
+  const steeringPivot = new THREE.Group();
+  steeringPivot.position.set(-0.37, 0.965, -0.20);
+  steeringPivot.rotation.x = 0.28; // natural ergonomic tilt angled toward driver chest
+  interiorGroup.add(steeringPivot);
+
+  const steeringCol = new THREE.Mesh(track(new THREE.CylinderGeometry(0.036, 0.046, 0.22, 10)), interiorMat);
+  steeringCol.rotation.x = Math.PI / 2;
+  steeringCol.position.z = -0.11;
+  steeringPivot.add(steeringCol);
+
+  const steeringWheel = new THREE.Group();
+  steeringPivot.add(steeringWheel);
+
+  const wheelRimGeo = track(new THREE.TorusGeometry(0.155, 0.02, 10, 26));
+  const wheelRim = new THREE.Mesh(wheelRimGeo, alcantaraMat);
+  steeringWheel.add(wheelRim);
+
+  // Signature red 12 o'clock centering stripe so wheel movement pops visibly!
+  const wheelStripe = new THREE.Mesh(track(new THREE.BoxGeometry(0.026, 0.044, 0.046)), caliperMat);
+  wheelStripe.position.set(0, 0.155, 0);
+  steeringWheel.add(wheelStripe);
+
+  // Brushed aluminum 3-spoke RS hub
+  const wheelHub = new THREE.Mesh(track(new THREE.CylinderGeometry(0.048, 0.05, 0.036, 14)), interiorMat);
+  wheelHub.rotation.x = Math.PI / 2;
+  steeringWheel.add(wheelHub);
+  const spokeH = new THREE.Mesh(track(new THREE.BoxGeometry(0.28, 0.024, 0.018)), chromeMat);
+  steeringWheel.add(spokeH);
+  const spokeV = new THREE.Mesh(track(new THREE.BoxGeometry(0.028, 0.14, 0.018)), chromeMat);
+  spokeV.position.set(0, -0.075, 0);
+  steeringWheel.add(spokeV);
+
+  // Hand grip anchors mounted directly onto steering wheel rim at 9 & 3 o'clock
+  const handGripL = new THREE.Object3D();
+  handGripL.position.set(-0.152, 0.015, 0.012);
+  steeringWheel.add(handGripL);
+
+  const handGripR = new THREE.Object3D();
+  handGripR.position.set(0.152, 0.015, 0.012);
+  steeringWheel.add(handGripR);
+
+  // Detailed Driver Figure seated inside left seat (x = -0.37)
+  const driverGroup = new THREE.Group();
+  driverGroup.position.set(-0.37, 0.71, 0.12);
+  interiorGroup.add(driverGroup);
+
+  const driverTorso = new THREE.Group();
+  driverTorso.rotation.x = -0.14;
+  driverGroup.add(driverTorso);
+
+  const torsoMesh = new THREE.Mesh(track(new THREE.BoxGeometry(0.32, 0.42, 0.19)), suitMat);
+  torsoMesh.position.set(0, 0.21, 0);
+  driverTorso.add(torsoMesh);
+
+  // Red 4-point racing harness shoulder straps
+  const strapGeo = track(new THREE.BoxGeometry(0.048, 0.4, 0.022));
+  for (const sx of [-0.085, 0.085]) {
+    const strap = new THREE.Mesh(strapGeo, caliperMat);
+    strap.position.set(sx, 0.21, -0.1);
+    driverTorso.add(strap);
+  }
+
+  // Helmeted head with tinted visor + racing accent stripe
+  const driverHead = new THREE.Group();
+  driverHead.position.set(0, 0.48, -0.02);
+  driverTorso.add(driverHead);
+
+  const helmet = new THREE.Mesh(track(new THREE.SphereGeometry(0.126, 18, 14)), helmetMat);
+  helmet.scale.set(0.95, 1.02, 1.08);
+  driverHead.add(helmet);
+
+  const helmetStripe = new THREE.Mesh(track(new THREE.BoxGeometry(0.036, 0.03, 0.245)), caliperMat);
+  helmetStripe.position.set(0, 0.12, 0);
+  driverHead.add(helmetStripe);
+
+  // Visor centered around phi=PI/2 rotated PI -> faces straight ahead (-Z) out the windshield
+  const visor = new THREE.Mesh(
+    track(new THREE.SphereGeometry(0.131, 16, 10, Math.PI * 0.5 - 1.02, 2.04, Math.PI * 0.29, Math.PI * 0.24)),
+    visorMat,
+  );
+  visor.rotation.y = Math.PI;
+  driverHead.add(visor);
+
+  // Dynamic Driver Arms & Gloves tracking the steering wheel hands smoothly at all angles!
+  const armGeo = track(new THREE.CylinderGeometry(0.034, 0.044, 1.0, 8));
+  armGeo.translate(0, 0.5, 0); // origin at shoulder, extends along +Y
+  const gloveGeo = track(new THREE.SphereGeometry(0.042, 10, 8));
+
+  const leftArm = new THREE.Mesh(armGeo, suitMat);
+  const rightArm = new THREE.Mesh(armGeo, suitMat);
+  interiorGroup.add(leftArm);
+  interiorGroup.add(rightArm);
+
+  const leftGlove = new THREE.Mesh(gloveGeo, skinMat);
+  const rightGlove = new THREE.Mesh(gloveGeo, skinMat);
+  interiorGroup.add(leftGlove);
+  interiorGroup.add(rightGlove);
+
+  // Pre-allocated scratch vectors for zero-GC driver arm IK update every frame
+  const _shL = new THREE.Vector3(-0.54, 1.05, 0.05);
+  const _shR = new THREE.Vector3(-0.2, 1.05, 0.05);
+  const _handPos = new THREE.Vector3();
+  const _armDir = new THREE.Vector3();
+  const _armUp = new THREE.Vector3(0, 1, 0);
+
+  const aimArm = (arm: THREE.Mesh, glove: THREE.Mesh, shoulder: THREE.Vector3, target: THREE.Object3D) => {
+    _handPos.copy(target.position).applyMatrix4(steeringWheel.matrix);
+    _handPos.applyMatrix4(steeringPivot.matrix);
+    glove.position.copy(_handPos);
+
+    _armDir.subVectors(_handPos, shoulder);
+    const len = _armDir.length();
+    arm.position.copy(shoulder);
+    arm.scale.set(1, Math.max(0.1, len), 1);
+    arm.quaternion.setFromUnitVectors(_armUp, _armDir.normalize());
+  };
+
+  const updateDriver = (steerAngle: number, slipRad: number, bodyRoll: number) => {
+    // Rotate steering wheel (+rotation.z turns counter-clockwise = LEFT from driver's view looking down -Z)
+    steeringWheel.rotation.z = steerAngle * 2.55;
+    // Update matrix locally before projecting hands into interiorGroup coordinates
+    steeringWheel.updateMatrix();
+    steeringPivot.updateMatrix();
+
+    aimArm(leftArm, leftGlove, _shL, handGripL);
+    aimArm(rightArm, rightGlove, _shR, handGripR);
+
+    // Subtle expressive head turn into corners/drifts + natural lean with G-force
+    driverHead.rotation.y = THREE.MathUtils.clamp(steerAngle * 0.42 + slipRad * 0.28, -0.52, 0.52);
+    driverHead.rotation.z = THREE.MathUtils.clamp(-steerAngle * 0.14 - bodyRoll * 0.9, -0.22, 0.22);
+    driverTorso.rotation.z = THREE.MathUtils.clamp(-steerAngle * 0.08 - bodyRoll * 0.65, -0.14, 0.14);
+  };
+  updateDriver(0, 0, 0);
 
   // Sculpted Long Painted Avant Roof Cap curving seamlessly to tailgate spoiler
   const roofShape = new THREE.Shape();
@@ -436,26 +666,99 @@ export function createRallyCar(textures: ProceduralTextures): RallyCarRig {
   splitter.position.set(0, 0.245, -2.16);
   body.add(splitter);
 
-  // Sharp C8 RS6 Matrix LED Headlights + glowing white DRL blade signature!
-  const headHousingGeo = track(new THREE.BoxGeometry(0.46, 0.115, 0.08));
-  const drlBarGeo = track(new THREE.BoxGeometry(0.44, 0.028, 0.03));
+  // HD Matrix LED Laser Headlights: smoked bezel, chrome trim, dual DRL blade, 3 projector cubes, ice-blue laser line & lens flares
+  const headHousingGeo = track(new THREE.BoxGeometry(0.49, 0.128, 0.095));
+  const chromeTrimGeo = track(new THREE.BoxGeometry(0.505, 0.012, 0.04));
+  const drlBottomGeo = track(new THREE.BoxGeometry(0.45, 0.022, 0.028));
+  const drlWingGeo = track(new THREE.BoxGeometry(0.16, 0.02, 0.028));
+  const drlDividerGeo = track(new THREE.BoxGeometry(0.018, 0.056, 0.028));
+  const projCubeGeo = track(new THREE.BoxGeometry(0.072, 0.048, 0.032));
+  const laserLineGeo = track(new THREE.BoxGeometry(0.016, 0.052, 0.034));
+  const lensGlassGeo = track(new THREE.BoxGeometry(0.48, 0.118, 0.012));
+
+  const lensGlassMat = track(
+    new THREE.MeshPhysicalMaterial({
+      color: 0xe6f2ff,
+      metalness: 0.08,
+      roughness: 0.04,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.02,
+      transparent: true,
+      opacity: 0.22,
+      depthWrite: false,
+    }),
+  );
+
+  const flareMat = track(
+    new THREE.SpriteMaterial({
+      map: textures.headlightFlareMap,
+      color: 0xe8f4ff,
+      transparent: true,
+      opacity: 0.72,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      depthTest: true,
+    }),
+  );
+
   for (const sx of [-1, 1]) {
+    const lampGroup = new THREE.Group();
+    lampGroup.position.set(sx * 0.74, 0.72, -2.145);
+    lampGroup.rotation.y = sx * -0.17;
+    lampGroup.rotation.z = sx * -0.045;
+
+    // Deep smoked housing bezel
     const h = new THREE.Mesh(headHousingGeo, blackOpticsMat);
-    h.position.set(sx * 0.74, 0.72, -2.145);
-    h.rotation.y = sx * -0.16;
-    h.rotation.z = sx * -0.04;
-    body.add(h);
+    lampGroup.add(h);
 
-    const drl = new THREE.Mesh(drlBarGeo, drlMat);
-    drl.position.set(sx * 0.74, 0.695, -2.188);
-    drl.rotation.y = sx * -0.16;
-    drl.rotation.z = sx * -0.04;
-    body.add(drl);
+    // Thin chrome upper optical brow
+    const topTrim = new THREE.Mesh(chromeTrimGeo, chromeMat);
+    topTrim.position.set(0, 0.058, -0.038);
+    lampGroup.add(topTrim);
 
-    const proj = new THREE.Mesh(track(new THREE.BoxGeometry(0.11, 0.055, 0.03)), drlMat);
-    proj.position.set(sx * 0.68, 0.735, -2.186);
-    proj.rotation.y = sx * -0.16;
-    body.add(proj);
+    // Signature lower LED DRL blade + outer angled wing
+    const drlLower = new THREE.Mesh(drlBottomGeo, drlMat);
+    drlLower.position.set(0, -0.038, -0.044);
+    lampGroup.add(drlLower);
+
+    const drlWing = new THREE.Mesh(drlWingGeo, drlMat);
+    drlWing.position.set(sx * 0.165, 0.012, -0.044);
+    drlWing.rotation.z = sx * 0.42;
+    lampGroup.add(drlWing);
+
+    // Vertical segmented LED tick dividers (signature Matrix DRL dashes)
+    for (const dx of [-0.14, -0.045, 0.05]) {
+      const tick = new THREE.Mesh(drlDividerGeo, drlMat);
+      tick.position.set(sx * dx, -0.012, -0.045);
+      tick.rotation.z = sx * 0.22;
+      lampGroup.add(tick);
+    }
+
+    // Three discrete Matrix LED projector cubes inside smoked housing
+    for (const px of [-0.125, -0.015, 0.095]) {
+      const cube = new THREE.Mesh(projCubeGeo, drlMat);
+      cube.position.set(sx * px, 0.016, -0.04);
+      lampGroup.add(cube);
+    }
+
+    // Signature ice-blue Laser Light accent strip between main projectors
+    const laserBar = new THREE.Mesh(laserLineGeo, laserAccentMat);
+    laserBar.position.set(sx * 0.04, 0.018, -0.043);
+    laserBar.rotation.z = sx * 0.18;
+    lampGroup.add(laserBar);
+
+    // Clear polycarbonate outer headlight lens cover
+    const glassCover = new THREE.Mesh(lensGlassGeo, lensGlassMat);
+    glassCover.position.set(0, 0, -0.058);
+    lampGroup.add(glassCover);
+
+    // Anamorphic starburst lens flare sprite floating right at main projector
+    const flare = new THREE.Sprite(flareMat);
+    flare.position.set(sx * 0.02, 0.012, -0.14);
+    flare.scale.set(0.95, 0.48, 1);
+    lampGroup.add(flare);
+
+    body.add(lampGroup);
   }
 
   // 5. Unmistakable Audi RS6 Rear End: Full-Width LED Light Bar, Diffuser & MASSIVE Oval RS Exhausts!
@@ -539,39 +842,90 @@ export function createRallyCar(textures: ProceduralTextures): RallyCarRig {
     exhaustFlames.push(flame);
   }
 
-  // Real dynamic headlights (bright cool-white Matrix LEDs lighting the wet mountain tarmac)
+  // Real dynamic HD Matrix LED SpotLights lighting wet mountain tarmac, guardrails & signs
   const createSpot = (xOffset: number) => {
-    const spot = new THREE.SpotLight(0xeef6ff, 7.8, 66, Math.PI / 4.9, 0.5, 1.28);
-    spot.position.set(xOffset, 0.7, -2.18);
-    spot.target.position.set(xOffset * 1.4, -0.5, -26);
+    const spot = new THREE.SpotLight(0xedf5ff, 14.5, 92, Math.PI / 5.2, 0.62, 1.2);
+    spot.position.set(xOffset, 0.72, -2.22);
+    spot.target.position.set(xOffset * 1.15, -0.55, -34);
     body.add(spot);
     body.add(spot.target);
     return spot;
   };
-  const headlightLeft = createSpot(-0.66);
-  const headlightRight = createSpot(0.66);
+  const headlightLeft = createSpot(-0.72);
+  const headlightRight = createSpot(0.72);
 
-  // Subtle volumetric Matrix LED rain cones
-  const beamGeo = track(new THREE.ConeGeometry(2.8, 17, 14, 1, true));
-  beamGeo.translate(0, -8.5, 0);
-  beamGeo.rotateX(Math.PI / 2);
-  const beamMat = track(
-    new THREE.MeshBasicMaterial({
-      color: 0xdbeeff,
-      transparent: true,
-      opacity: 0.048,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-    }),
-  );
-  const lBeam = new THREE.Mesh(beamGeo, beamMat);
-  lBeam.position.set(-0.66, 0.68, -2.22);
-  body.add(lBeam);
-  const rBeam = new THREE.Mesh(beamGeo, beamMat);
-  rBeam.position.set(0.66, 0.68, -2.22);
-  body.add(rBeam);
-  const headlightBeams = [lBeam, rBeam];
+  // Soft Fresnel Volumetric Matrix LED Light Beams (zero hard cone edges from any camera angle!)
+  const createBeamShaderMat = (baseColor: THREE.Color, opacity: number) =>
+    track(
+      new THREE.ShaderMaterial({
+        uniforms: {
+          uColor: { value: baseColor },
+          uOpacity: { value: opacity },
+        },
+        vertexShader: `
+          varying vec2 vUv;
+          varying vec3 vViewNormal;
+          varying vec3 vViewDir;
+          void main() {
+            vUv = uv;
+            vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+            vViewNormal = normalize(normalMatrix * normal);
+            vViewDir = normalize(-mvPos.xyz);
+            gl_Position = projectionMatrix * mvPos;
+          }
+        `,
+        fragmentShader: `
+          uniform vec3 uColor;
+          uniform float uOpacity;
+          varying vec2 vUv;
+          varying vec3 vViewNormal;
+          varying vec3 vViewDir;
+          void main() {
+            // vUv.y = 1.0 at lens opening -> 0.0 at far tip
+            float distFade = pow(clamp(vUv.y, 0.0, 1.0), 1.9);
+            float lensFade = smoothstep(0.0, 0.11, 1.0 - vUv.y);
+            // Smooth view-angle Fresnel hides silhouette cone edges completely
+            float ndv = abs(dot(normalize(vViewNormal), normalize(vViewDir)));
+            float edgeSoft = pow(ndv, 2.35);
+            float alpha = distFade * lensFade * edgeSoft * uOpacity;
+            gl_FragColor = vec4(uColor * alpha, alpha);
+          }
+        `,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        side: THREE.FrontSide,
+      }),
+    );
+
+  // Outer wide low-beam wash
+  const outerBeamGeo = track(new THREE.CylinderGeometry(0.14, 3.3, 25, 24, 1, true));
+  outerBeamGeo.translate(0, -12.5, 0);
+  outerBeamGeo.rotateX(Math.PI / 2);
+  const outerBeamMat = createBeamShaderMat(new THREE.Color(0xcde6ff), 0.115);
+
+  // Inner focused cool-ice Laser high-beam core
+  const innerBeamGeo = track(new THREE.CylinderGeometry(0.07, 1.25, 20, 18, 1, true));
+  innerBeamGeo.translate(0, -10.0, 0);
+  innerBeamGeo.rotateX(Math.PI / 2);
+  const innerBeamMat = createBeamShaderMat(new THREE.Color(0xeef8ff), 0.14);
+
+  const headlightBeams: THREE.Mesh[] = [];
+  for (const bx of [-0.72, 0.72]) {
+    const outer = new THREE.Mesh(outerBeamGeo, outerBeamMat);
+    outer.position.set(bx, 0.7, -2.26);
+    outer.rotation.x = -0.04;
+    outer.rotation.y = bx > 0 ? -0.025 : 0.025;
+    body.add(outer);
+
+    const inner = new THREE.Mesh(innerBeamGeo, innerBeamMat);
+    inner.position.set(bx, 0.7, -2.26);
+    inner.rotation.x = -0.035;
+    inner.rotation.y = bx > 0 ? -0.02 : 0.02;
+    body.add(inner);
+
+    headlightBeams.push(outer, inner);
+  }
 
   // 6. 22" RS 5-V-Spoke Machined Wheels + Wide Low-Profile Tires + Drilled Rotors & Red 6-Piston Calipers!
   const tireProfile = [
@@ -687,6 +1041,7 @@ export function createRallyCar(textures: ProceduralTextures): RallyCarRig {
     headlightRight,
     headlightBeams,
     contactShadow,
+    updateDriver,
     dispose: () => {
       disposables.forEach((d) => d.dispose());
     },

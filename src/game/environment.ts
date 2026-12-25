@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
   BARRIER_HALF_WIDTH,
   DITCH_OUTER_EDGE,
@@ -368,20 +369,25 @@ export function buildNordicEnvironment(
             gl_FragColor.rgb += vec3(1.0, 0.04, 0.06) * tailLat * tailLong * wetBoost * brakeBoost * 0.65 * distFade;
           }
 
-          // Cool-white Matrix LED headlight pool reflecting ahead on wet road
-          if (along > 0.8 && along < 36.0 && abs(across) < 9.5) {
-            float fwdDist = along - 2.2;
-            float beamSpread = 1.6 + max(0.0, fwdDist) * 0.26;
-            float headLat = exp(-(across * across) / (beamSpread * beamSpread * 0.48));
-            float headLong = exp(-max(0.0, fwdDist) * 0.075) * smoothstep(0.8, 2.8, along);
-            float wetSpec = 0.34 + 0.72 * pMask;
-            gl_FragColor.rgb += vec3(0.68, 0.85, 1.0) * headLat * headLong * wetSpec * 0.38 * distFade;
+          // Twin sharp Matrix LED headlight beams reflecting ahead on wet road
+          if (along > 0.6 && along < 48.0 && abs(across) < 11.0) {
+            float fwdDist = max(0.0, along - 2.1);
+            float beamWidth = 0.62 + fwdDist * 0.145;
+            float leftDx = across + (0.72 + fwdDist * 0.025);
+            float rightDx = across - (0.72 + fwdDist * 0.025);
+            float twinCore = exp(-(leftDx * leftDx) / (beamWidth * beamWidth * 0.36))
+                           + exp(-(rightDx * rightDx) / (beamWidth * beamWidth * 0.36));
+            float wideWash = exp(-(across * across) / ((2.2 + fwdDist * 0.24) * (2.2 + fwdDist * 0.24) * 0.52));
+            float headLong = exp(-fwdDist * 0.058) * smoothstep(0.6, 2.3, along);
+            float wetSpec = 0.36 + 0.85 * pMask;
+            vec3 headCol = vec3(0.76, 0.9, 1.0) * twinCore * 0.42 + vec3(0.62, 0.79, 1.0) * wideWash * 0.18;
+            gl_FragColor.rgb += headCol * headLong * wetSpec * distFade;
           }
         }
         #include <fog_fragment>`,
       );
   };
-  roadMat.customProgramCacheKey = () => 'mountain-drift-wet-road-v2';
+  roadMat.customProgramCacheKey = () => 'mountain-drift-wet-road-v3';
 
   const roadMesh = new THREE.Mesh(roadGeo, roadMat);
   roadMesh.receiveShadow = !isSoftwareGl;
@@ -862,7 +868,7 @@ export function buildNordicEnvironment(
   buildCabin(165, 1, 32);
   buildCabin(475, -1, 36);
 
-  // 9. Instanced Norwegian Spruce Pines + Golden Autumn Birch Trees
+  // 9. Dense Lush Instanced Norwegian Spruce Pines + Golden Autumn Birch Forest
   const rand = seededRand(198409);
   const spruceTransforms: THREE.Matrix4[] = [];
   const spruceColors: THREE.Color[] = [];
@@ -870,63 +876,84 @@ export function buildNordicEnvironment(
   const birchColors: THREE.Color[] = [];
   const rockTransforms: THREE.Matrix4[] = [];
 
+  // Record cabin coordinates so trees frame them cleanly without clipping inside roofs
+  const cabinClearance: [number, number, number][] = [
+    [165, 1, 32],
+    [475, -1, 36],
+  ].map(([idx, side, dist]) => {
+    const cs = track.samples[idx];
+    return [cs.position.x + cs.right.x * side * dist, cs.position.z + cs.right.z * side * dist, 11.5];
+  });
+  const isNearCabin = (x: number, z: number): boolean => {
+    for (const [cx, cz, r] of cabinClearance) {
+      const dx = x - cx;
+      const dz = z - cz;
+      if (dx * dx + dz * dz < r * r) return true;
+    }
+    return false;
+  };
+
+  // Subtle multiplier tints (textures carry rich pine green & layered golden autumn birch foliage)
   const birchPalette = [
-    new THREE.Color(0xd97706),
-    new THREE.Color(0xb45309),
-    new THREE.Color(0xc2410c),
-    new THREE.Color(0xeab308),
-    new THREE.Color(0x9a3412),
+    new THREE.Color(0xfff4cf), // sunlit golden birch
+    new THREE.Color(0xffd794), // warm amber gold
+    new THREE.Color(0xffbc78), // autumn orange-gold
+    new THREE.Color(0xffe5a8), // honey yellow
+    new THREE.Color(0xf2a866), // russet autumn copper
   ];
 
   const sprucePalette = [
-    new THREE.Color(0x1f3626),
-    new THREE.Color(0x233d29),
-    new THREE.Color(0x1a2e22),
-    new THREE.Color(0x2a452b),
+    new THREE.Color(0xecf6e2),
+    new THREE.Color(0xd6e8cc),
+    new THREE.Color(0xf7fcf0),
+    new THREE.Color(0xc9dfc4),
+    new THREE.Color(0xe0eed4),
   ];
 
+  const pushTree = (tx: number, tz: number, ty: number, scaleMin: number, scaleSpan: number, birchChance: number) => {
+    const scale = scaleMin + rand() * scaleSpan;
+    dummy.position.set(tx, ty - 0.35, tz);
+    dummy.rotation.set(0, rand() * Math.PI * 2, 0);
+    dummy.scale.set(scale, scale * (0.9 + rand() * 0.28), scale);
+    dummy.updateMatrix();
+    if (rand() < birchChance) {
+      birchTransforms.push(dummy.matrix.clone());
+      birchColors.push(birchPalette[Math.floor(rand() * birchPalette.length)]);
+    } else {
+      spruceTransforms.push(dummy.matrix.clone());
+      spruceColors.push(sprucePalette[Math.floor(rand() * sprucePalette.length)]);
+    }
+  };
+
   const totalSamples = track.sampleCount;
-  for (let i = 0; i <= totalSamples; i += 2) {
+  // Layer 1: Dense roadside forest corridor framing the mountain pass
+  const roadsideStep = isSoftwareGl ? 3 : 1;
+  for (let i = 0; i <= totalSamples; i += roadsideStep) {
     const s = track.samples[i];
     const onBridge = track.isBridge(s.t);
     if (onBridge) continue;
 
     for (const side of [-1, 1]) {
-      // Cluster density: 2–3 trees on each flank at staggered distances
-      const count = 2 + (rand() > 0.55 ? 1 : 0);
+      const count = isSoftwareGl ? 1 : 1 + (rand() > 0.35 ? 1 : 0);
       for (let k = 0; k < count; k++) {
-        const lateral = 16.0 + rand() * 34;
-        const along = (rand() - 0.5) * 9;
+        const lateral = 14.8 + rand() * 34;
+        const along = (rand() - 0.5) * 9.5;
         const tx = s.position.x + s.right.x * side * lateral + s.tangent.x * along;
         const tz = s.position.z + s.right.z * side * lateral + s.tangent.z * along;
 
-        // Ensure tree stays completely clear of the road & adjacent hairpin loops
-        const { y: ty, dist: roadDist } = getTerrainInfo(tx, tz);
-        if (roadDist < 15.5) continue;
+        const { y: ty, roadY, dist: roadDist } = getTerrainInfo(tx, tz);
+        if (roadDist < 14.5 || ty > roadY + 60 || isNearCabin(tx, tz)) continue;
 
-        const scale = 0.8 + rand() * 0.72;
-        dummy.position.set(tx, ty - 0.25, tz);
-        dummy.rotation.set(0, rand() * Math.PI * 2, 0);
-        dummy.scale.set(scale, scale * (0.92 + rand() * 0.25), scale);
-        dummy.updateMatrix();
-
-        // 42% golden-orange autumn birch, 58% dark Norwegian spruce (classic Trollvei 84 contrast!)
-        if (rand() < 0.42) {
-          birchTransforms.push(dummy.matrix.clone());
-          birchColors.push(birchPalette[Math.floor(rand() * birchPalette.length)]);
-        } else {
-          spruceTransforms.push(dummy.matrix.clone());
-          spruceColors.push(sprucePalette[Math.floor(rand() * sprucePalette.length)]);
-        }
+        pushTree(tx, tz, ty, 0.85, 0.82, 0.42);
       }
 
       // Mossy boulders placed safely past the guardrails along mountainside flanks
-      if (rand() < 0.42) {
+      if (rand() < 0.28) {
         const lateral = 15.5 + rand() * 14.0;
         const rx = s.position.x + s.right.x * side * lateral;
         const rz = s.position.z + s.right.z * side * lateral;
         const { y: ry, dist: roadDist } = getTerrainInfo(rx, rz);
-        if (roadDist >= 15.0) {
+        if (roadDist >= 15.0 && !isNearCabin(rx, rz)) {
           dummy.position.set(rx, ry - 0.15, rz);
           dummy.rotation.set(rand() * 0.6, rand() * Math.PI * 2, rand() * 0.5);
           dummy.scale.set(0.85 + rand() * 1.15, 0.65 + rand() * 0.9, 0.85 + rand() * 1.1);
@@ -937,94 +964,305 @@ export function buildNordicEnvironment(
     }
   }
 
-  // Helper to ruffle spruce pine cones organically so silhouettes look like real Scandinavian evergreens
-  const makeSpruceTier = (radius: number, height: number, yOff: number, seed: number) => {
-    const g = keep(new THREE.ConeGeometry(radius, height, 11, 2));
-    const p = g.attributes.position as THREE.BufferAttribute;
-    for (let i = 0; i < p.count; i++) {
-      const vx = p.getX(i);
-      const vy = p.getY(i);
-      const vz = p.getZ(i);
-      const r = Math.hypot(vx, vz);
-      if (r > 0.05) {
-        const ang = Math.atan2(vz, vx);
-        const ripple = 0.8 + 0.24 * Math.sin(ang * 5.0 + seed) + 0.1 * Math.cos(ang * 3.0 - seed);
-        const droop = vy < 0 ? -0.35 * (0.5 + 0.5 * Math.sin(ang * 6.0 + seed * 1.7)) : 0;
-        p.setXYZ(i, vx * ripple, vy + droop, vz * ripple);
+  // Layer 2: Deep mid-slope & mountainside forest carpet climbing up the ridges
+  const slopeStep = isSoftwareGl ? 6 : 3;
+  for (let i = 0; i <= totalSamples; i += slopeStep) {
+    const s = track.samples[i];
+    if (track.isBridge(s.t)) continue;
+
+    for (const side of [-1, 1]) {
+      const slopeCount = isSoftwareGl ? 1 : 2 + (rand() > 0.4 ? 1 : 0);
+      for (let k = 0; k < slopeCount; k++) {
+        const lateral = 38 + rand() * 98;
+        const along = (rand() - 0.5) * 18;
+        const tx = s.position.x + s.right.x * side * lateral + s.tangent.x * along;
+        const tz = s.position.z + s.right.z * side * lateral + s.tangent.z * along;
+
+        const { y: ty, roadY, dist: roadDist } = getTerrainInfo(tx, tz);
+        if (roadDist < 22 || ty > roadY + 62 || ty < roadY - 46 || isNearCabin(tx, tz)) continue;
+
+        pushTree(tx, tz, ty, 0.98, 0.98, 0.34);
       }
     }
-    g.translate(0, yOff, 0);
-    g.computeVertexNormals();
-    return g;
+  }
+
+  // Layer 3: Natural clumped woodland groves across distant valley floors & flanks
+  const groveAttempts = isSoftwareGl ? 380 : 1900;
+  for (let i = 0; i < groveAttempts; i++) {
+    const tx = terCenterX + (rand() - 0.5) * terW * 0.84;
+    const tz = terCenterZ + (rand() - 0.5) * terD * 0.84;
+    // Use fbm noise so trees form natural Nordic woodland clusters rather than a uniform grid
+    if (fbm(tx * 0.008 + 11.4, tz * 0.008 - 6.7) < 0.43) continue;
+
+    const { y: ty, roadY, dist: roadDist } = getTerrainInfo(tx, tz);
+    if (roadDist < 38 || ty > roadY + 66 || ty < roadY - 58 || isNearCabin(tx, tz)) continue;
+
+    pushTree(tx, tz, ty, 1.08, 1.05, 0.28);
+  }
+
+  // Shared wind-sway & golden sunset backlight translucency uniforms for realistic living trees
+  const treeUniforms = {
+    uTime: { value: 0 },
+    uSunDir: { value: new THREE.Vector3(-0.62, 0.12, -0.78).normalize() },
   };
 
-  // Spruce trunks + 5 irregular drooping foliage tiers
-  const spTrunkGeo = keep(new THREE.CylinderGeometry(0.18, 0.34, 4.8, 7));
-  spTrunkGeo.translate(0, 2.4, 0);
-  const spTrunkMat = keep(new THREE.MeshStandardMaterial({ color: 0x3b2c20, roughness: 0.94 }));
-  const spTrunks = new THREE.InstancedMesh(spTrunkGeo, spTrunkMat, spruceTransforms.length);
+  const applyFoliageShader = (mat: THREE.MeshStandardMaterial, swayAmp: number, cacheKey: string) => {
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uTime = treeUniforms.uTime;
+      shader.uniforms.uSunDir = treeUniforms.uSunDir;
 
-  const spFoliageMat = keep(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.86, metalness: 0.04 }));
-  const spTiers = [
-    makeSpruceTier(2.85, 4.1, 3.8, 0.7),
-    makeSpruceTier(2.4, 3.8, 5.7, 2.1),
-    makeSpruceTier(1.9, 3.5, 7.6, 3.8),
-    makeSpruceTier(1.38, 3.1, 9.4, 5.3),
-    makeSpruceTier(0.86, 2.6, 11.1, 6.9),
-  ].map((geo) => new THREE.InstancedMesh(geo, spFoliageMat, spruceTransforms.length));
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+          uniform float uTime;
+          varying vec3 vTreeWorldPos;`,
+        )
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+          float hWeight = clamp((position.y - 1.4) / 10.0, 0.0, 1.0);
+          hWeight *= hWeight;
+          #ifdef USE_INSTANCING
+            vec3 instBase = vec3(instanceMatrix[3][0], instanceMatrix[3][1], instanceMatrix[3][2]);
+          #else
+            vec3 instBase = vec3(0.0);
+          #endif
+          float phase = instBase.x * 0.17 + instBase.z * 0.13 + position.y * 0.32;
+          transformed.x += sin(uTime * 1.25 + phase) * ${swayAmp.toFixed(3)} * hWeight;
+          transformed.z += cos(uTime * 0.95 + phase * 1.18) * ${(swayAmp * 0.65).toFixed(3)} * hWeight;`,
+        )
+        .replace(
+          '#include <worldpos_vertex>',
+          `#include <worldpos_vertex>
+          #ifdef USE_INSTANCING
+            vTreeWorldPos = (modelMatrix * instanceMatrix * vec4(transformed, 1.0)).xyz;
+          #else
+            vTreeWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+          #endif`,
+        );
 
-  spruceTransforms.forEach((m, i) => {
-    spTrunks.setMatrixAt(i, m);
-    const col = spruceColors[i];
-    spTiers.forEach((tier) => {
-      tier.setMatrixAt(i, m);
-      tier.setColorAt(i, col);
-    });
-  });
-  [spTrunks, ...spTiers].forEach((mesh) => {
-    mesh.computeBoundingSphere();
-    group.add(mesh);
-  });
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+          uniform vec3 uSunDir;
+          varying vec3 vTreeWorldPos;`,
+        )
+        .replace(
+          '#include <fog_fragment>',
+          `{
+            // Golden sunset subsurface rim translucency through leaves & pine needles
+            vec3 vDir = normalize(vTreeWorldPos - cameraPosition);
+            float sunBack = pow(max(dot(vDir, uSunDir), 0.0), 3.0);
+            gl_FragColor.rgb += diffuseColor.rgb * vec3(1.0, 0.64, 0.24) * sunBack * 0.45;
+          }
+          #include <fog_fragment>`,
+        );
+    };
+    mat.customProgramCacheKey = () => cacheKey;
+  };
 
-  // Autumn Birch pale bark trunks + organic multi-clump foliage crown (3 displaced overlapping clusters!)
-  const makeLeafCluster = (rad: number, ox: number, oy: number, oz: number, seed: number) => {
-    const g = keep(new THREE.IcosahedronGeometry(rad, 1));
-    const p = g.attributes.position as THREE.BufferAttribute;
-    for (let i = 0; i < p.count; i++) {
-      const vx = p.getX(i);
-      const vy = p.getY(i);
-      const vz = p.getZ(i);
-      const disp = 0.84 + 0.22 * Math.sin(vx * 2.1 + seed) * Math.cos(vz * 2.3 - seed) + 0.1 * Math.sin(vy * 3.0);
-      p.setXYZ(i, vx * disp + ox, vy * disp * 1.15 + oy, vz * disp + oz);
+  // Helper: create a gently drooping V-cupped evergreen branch bough card (4 tris for fast dense forest instancing)
+  const makeArchedBoughCard = (width: number, length: number, droop: number): THREE.BufferGeometry => {
+    const g = new THREE.PlaneGeometry(width, length, 2, 1);
+    const pos = g.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i < pos.count; i++) {
+      const px = pos.getX(i);
+      const py = pos.getY(i);
+      const t = (py + length * 0.5) / length;
+      const cup = Math.abs(px) * 0.24;
+      const archY = -t * droop + cup;
+      pos.setXYZ(i, px, archY, t * length);
     }
     g.computeVertexNormals();
     return g;
   };
 
-  const biTrunkGeo = keep(new THREE.CylinderGeometry(0.12, 0.22, 6.0, 7));
-  biTrunkGeo.translate(0, 3.0, 0);
-  const biTrunkMat = keep(new THREE.MeshStandardMaterial({ color: 0xd5cec2, roughness: 0.84 }));
+  // Build lush Norwegian Spruce crown (10 overlapping spiral whorls of extra-wide full boughs + 3-plane leader tip!)
+  const spBoughParts: THREE.BufferGeometry[] = [];
+  const tRand = seededRand(9090);
+  const whorlCount = 10;
+  for (let w = 0; w < whorlCount; w++) {
+    const frac = w / (whorlCount - 1); // 0 bottom -> 1 top
+    const wy = 1.65 + frac * 10.6;
+    const len = THREE.MathUtils.lerp(4.45, 1.25, Math.pow(frac, 0.85));
+    const wid = THREE.MathUtils.lerp(3.85, 1.25, Math.pow(frac, 0.85));
+    const droop = THREE.MathUtils.lerp(1.48, 0.16, frac);
+    const branchesInWhorl = w < 3 ? 7 : w < 7 ? 6 : 5;
+    const baseAngle = w * 0.82;
+    for (let b = 0; b < branchesInWhorl; b++) {
+      const ang = baseAngle + (b / branchesInWhorl) * Math.PI * 2 + (tRand() - 0.5) * 0.24;
+      const card = makeArchedBoughCard(wid * (0.9 + tRand() * 0.22), len * (0.9 + tRand() * 0.2), droop);
+      const tiltX = THREE.MathUtils.lerp(0.24, -0.52, frac) + (tRand() - 0.5) * 0.14;
+      const rollZ = (tRand() - 0.5) * 0.22;
+      const m = new THREE.Matrix4().compose(
+        new THREE.Vector3(0, wy + (tRand() - 0.5) * 0.26, 0),
+        new THREE.Quaternion().setFromEuler(new THREE.Euler(tiltX, ang, rollZ, 'YXZ')),
+        new THREE.Vector3(1, 1, 1),
+      );
+      card.applyMatrix4(m);
+      spBoughParts.push(card);
+    }
+  }
+  // Full 3-plane upright evergreen leader crown at very top
+  for (let k = 0; k < 3; k++) {
+    const tip = new THREE.PlaneGeometry(1.35, 2.75, 1, 1);
+    tip.translate(0, 12.6, 0);
+    tip.rotateY(k * (Math.PI / 3));
+    spBoughParts.push(tip);
+  }
+  const spBoughsGeo = keep(mergeGeometries(spBoughParts, false)!);
+  spBoughParts.forEach((g) => g.dispose());
+
+  // Tapered spruce trunk with slight root flare tucked inside thick crown
+  const spTrunkGeo = keep(new THREE.CylinderGeometry(0.06, 0.36, 12.0, 7, 1));
+  spTrunkGeo.translate(0, 6.0, 0);
+  const spTrunkMat = keep(
+    new THREE.MeshStandardMaterial({
+      map: textures.pineBarkMap,
+      roughness: 0.94,
+      metalness: 0.02,
+    }),
+  );
+  const spTrunks = new THREE.InstancedMesh(spTrunkGeo, spTrunkMat, spruceTransforms.length);
+
+  const spFoliageMat = keep(
+    new THREE.MeshStandardMaterial({
+      map: textures.spruceBranchMap,
+      alphaTest: 0.22,
+      side: THREE.DoubleSide,
+      roughness: 0.86,
+      metalness: 0.02,
+    }),
+  );
+  applyFoliageShader(spFoliageMat, 0.22, 'mountain-drift-spruce-foliage-v2');
+
+  const spFoliageInst = new THREE.InstancedMesh(spBoughsGeo, spFoliageMat, spruceTransforms.length);
+  spruceTransforms.forEach((m, i) => {
+    spTrunks.setMatrixAt(i, m);
+    spFoliageInst.setMatrixAt(i, m);
+    spFoliageInst.setColorAt(i, spruceColors[i]);
+  });
+  spTrunks.computeBoundingSphere();
+  spFoliageInst.computeBoundingSphere();
+  group.add(spTrunks);
+  group.add(spFoliageInst);
+
+  // Build forked Scandinavian White Birch trunk + graceful spreading branches (1 merged BufferGeometry!)
+  const makeBranchSeg = (
+    x0: number,
+    y0: number,
+    z0: number,
+    x1: number,
+    y1: number,
+    z1: number,
+    rBottom: number,
+    rTop: number,
+    radial = 6,
+  ): THREE.BufferGeometry => {
+    const start = new THREE.Vector3(x0, y0, z0);
+    const end = new THREE.Vector3(x1, y1, z1);
+    const dir = new THREE.Vector3().subVectors(end, start);
+    const len = dir.length();
+    const g = new THREE.CylinderGeometry(rTop, rBottom, len, radial, 1);
+    g.translate(0, len * 0.5, 0);
+    const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+    g.applyMatrix4(new THREE.Matrix4().compose(start, q, new THREE.Vector3(1, 1, 1)));
+    return g;
+  };
+
+  const biWoodParts: THREE.BufferGeometry[] = [
+    // Slightly curved main birch trunk
+    makeBranchSeg(0, 0, 0, 0.08, 3.2, -0.05, 0.23, 0.145, 7),
+    makeBranchSeg(0.08, 3.2, -0.05, -0.06, 6.2, 0.06, 0.145, 0.075, 6),
+    // Graceful spreading primary branches
+    makeBranchSeg(0.04, 3.6, 0.0, 1.45, 6.0, 0.72, 0.085, 0.032, 5),
+    makeBranchSeg(-0.02, 4.0, 0.02, -1.35, 6.4, -0.68, 0.08, 0.03, 5),
+    makeBranchSeg(0.02, 4.6, -0.02, -0.42, 7.5, 1.15, 0.07, 0.026, 5),
+    makeBranchSeg(-0.04, 5.0, 0.04, 0.58, 8.1, -0.95, 0.062, 0.024, 5),
+    // Secondary forks
+    makeBranchSeg(0.88, 5.0, 0.42, 1.95, 6.8, 0.18, 0.042, 0.016, 5),
+    makeBranchSeg(-0.82, 5.4, -0.4, -1.82, 7.3, 0.22, 0.04, 0.016, 5),
+  ];
+  const biTrunkGeo = keep(mergeGeometries(biWoodParts, false)!);
+  biWoodParts.forEach((g) => g.dispose());
+
+  const biTrunkMat = keep(
+    new THREE.MeshStandardMaterial({
+      map: textures.birchBarkMap,
+      roughness: 0.85,
+      metalness: 0.02,
+    }),
+  );
   const biTrunks = new THREE.InstancedMesh(biTrunkGeo, biTrunkMat, birchTransforms.length);
 
-  const biCrownMat = keep(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.82 }));
-  const biClusters = [
-    makeLeafCluster(1.85, 0.0, 6.8, 0.0, 1.1),
-    makeLeafCluster(1.55, 1.05, 5.8, 0.65, 2.7),
-    makeLeafCluster(1.48, -0.95, 5.6, -0.58, 4.3),
-  ].map((geo) => new THREE.InstancedMesh(geo, biCrownMat, birchTransforms.length));
+  // Full, lush overlapping golden birch foliage clusters (16 anchors x 3 curved cards = 48 rich sprays!)
+  const biAnchors: [number, number, number, number][] = [
+    [0.0, 7.6, 0.0, 3.45],
+    [0.12, 9.0, 0.12, 2.85],
+    [0.0, 6.1, 0.0, 3.15],
+    [1.45, 6.2, 0.72, 3.05],
+    [1.92, 6.95, 0.15, 2.75],
+    [1.05, 5.3, 0.55, 2.65],
+    [-1.38, 6.5, -0.65, 3.05],
+    [-1.78, 7.2, 0.2, 2.7],
+    [-1.02, 5.5, -0.45, 2.65],
+    [-0.4, 7.7, 1.12, 3.0],
+    [0.58, 8.2, -0.92, 2.95],
+    [0.75, 6.7, -0.25, 2.95],
+    [-0.65, 6.3, 0.32, 2.95],
+    [0.45, 8.4, 0.85, 2.75],
+    [-0.55, 8.3, -0.68, 2.7],
+    [0.15, 7.1, -1.25, 2.65],
+  ];
+  const biLeafParts: THREE.BufferGeometry[] = [];
+  const blRand = seededRand(4242);
+  for (const [ax, ay, az, sz] of biAnchors) {
+    for (let c = 0; c < 3; c++) {
+      const card = new THREE.PlaneGeometry(sz * (0.92 + blRand() * 0.2), sz * (0.92 + blRand() * 0.2), 2, 1);
+      const cp = card.attributes.position as THREE.BufferAttribute;
+      for (let v = 0; v < cp.count; v++) {
+        const vx = cp.getX(v);
+        cp.setZ(v, -vx * vx * 0.12); // soft curved volume cup (4 tris per card)
+      }
+      card.computeVertexNormals();
+      const rotY = (c / 3) * Math.PI + (blRand() - 0.5) * 0.4;
+      const rotX = (blRand() - 0.5) * 0.78;
+      const rotZ = (blRand() - 0.5) * 0.48;
+      const m = new THREE.Matrix4().compose(
+        new THREE.Vector3(ax + (blRand() - 0.5) * 0.42, ay + (blRand() - 0.5) * 0.36, az + (blRand() - 0.5) * 0.42),
+        new THREE.Quaternion().setFromEuler(new THREE.Euler(rotX, rotY, rotZ, 'YXZ')),
+        new THREE.Vector3(1, 1, 1),
+      );
+      card.applyMatrix4(m);
+      biLeafParts.push(card);
+    }
+  }
+  const biCrownGeo = keep(mergeGeometries(biLeafParts, false)!);
+  biLeafParts.forEach((g) => g.dispose());
 
+  const biCrownMat = keep(
+    new THREE.MeshStandardMaterial({
+      map: textures.birchLeafClusterMap,
+      alphaTest: 0.2,
+      side: THREE.DoubleSide,
+      roughness: 0.78,
+      metalness: 0.02,
+    }),
+  );
+  applyFoliageShader(biCrownMat, 0.32, 'mountain-drift-birch-foliage-v2');
+
+  const biFoliageInst = new THREE.InstancedMesh(biCrownGeo, biCrownMat, birchTransforms.length);
   birchTransforms.forEach((m, i) => {
     biTrunks.setMatrixAt(i, m);
-    const col = birchColors[i];
-    biClusters.forEach((cl) => {
-      cl.setMatrixAt(i, m);
-      cl.setColorAt(i, col);
-    });
+    biFoliageInst.setMatrixAt(i, m);
+    biFoliageInst.setColorAt(i, birchColors[i]);
   });
-  [biTrunks, ...biClusters].forEach((mesh) => {
-    mesh.computeBoundingSphere();
-    group.add(mesh);
-  });
+  biTrunks.computeBoundingSphere();
+  biFoliageInst.computeBoundingSphere();
+  group.add(biTrunks);
+  group.add(biFoliageInst);
 
   // Organic displaced mossy wet slate boulders (Icosahedron detail 2 + upward moss tint!)
   const rockGeo = keep(new THREE.IcosahedronGeometry(1.0, 2));
@@ -1066,10 +1304,11 @@ export function buildNordicEnvironment(
   rockInst.computeBoundingSphere();
   group.add(rockInst);
 
-  // 10. Clear Golden-Hour Sunset Sky + live wet-road reflection uniform updates
+  // 10. Clear Golden-Hour Sunset Sky + live wet-road reflection & tree wind uniform updates
   const updateRain = (_anchorPos: THREE.Vector3, dt: number, reflection?: RoadReflectionState) => {
     skyMat.uniforms.uTime.value += dt;
     roadUniforms.uTime.value += dt;
+    treeUniforms.uTime.value += dt;
     if (reflection) {
       roadUniforms.uCarPos.value.copy(reflection.carPos);
       roadUniforms.uCarFwd.value.copy(reflection.carFwd);

@@ -43,9 +43,16 @@ const _alignQuat = new THREE.Quaternion();
 const _yawQuat = new THREE.Quaternion();
 const _tiltQuat = new THREE.Quaternion();
 const _tiltEuler = new THREE.Euler(0, 0, 0, 'YXZ');
-const _wheelOffL = new THREE.Vector3(-0.92, 0.05, 1.24);
-const _wheelOffR = new THREE.Vector3(0.92, 0.05, 1.24);
+const _wheelFL = new THREE.Vector3(-0.92, 0.04, -1.32);
+const _wheelFR = new THREE.Vector3(0.92, 0.04, -1.32);
+const _wheelRL = new THREE.Vector3(-0.92, 0.04, 1.28);
+const _wheelRR = new THREE.Vector3(0.92, 0.04, 1.28);
+const _wheelOffs = [_wheelFL, _wheelFR, _wheelRL, _wheelRR];
 const _exhaustOff = new THREE.Vector3(-0.44, 0.3, 2.24);
+const _skidDir = new THREE.Vector3();
+const _skidQuat = new THREE.Quaternion();
+const _skidAlign = new THREE.Quaternion();
+const _skidYaw = new THREE.Quaternion();
 const _zeroTouch: TouchInputState = {
   left: false,
   right: false,
@@ -54,8 +61,8 @@ const _zeroTouch: TouchInputState = {
   handbrake: false,
 };
 
-const MAX_SKID_MARKS = 360;
-const MAX_SMOKE = 130;
+const MAX_SKID_MARKS = 720;
+const MAX_SMOKE = 260;
 const GEAR_THRESHOLDS_KMH = [0, 62, 114, 168, 224, 290];
 const GEAR_TORQUE_MULT = [0, 1.46, 1.24, 1.07, 0.94, 0.84];
 
@@ -67,12 +74,17 @@ interface SmokeParticle {
   startScale: number;
   endScale: number;
   baseOpacity: number;
+  rot: number;
+  rotSpeed: number;
+  drag: number;
+  isSpark: boolean;
   active: boolean;
 }
 
 export interface EngineCallbacks {
   onHudUpdate: (snapshot: HudSnapshot) => void;
   onFinish: (result: RunResult) => void;
+  onCameraChange?: (mode: CameraMode) => void;
   onWebGLContextLost?: () => void;
 }
 
@@ -114,13 +126,18 @@ export class TrollveiEngine {
     brakeIntensity: 0.45,
   };
 
-  // Skid marks pool
+  // AWD 4-wheel treaded rubber skid marks pool (front + rear wheels!)
   private readonly skidMeshes: THREE.Mesh[] = [];
   private readonly skidGeo: THREE.PlaneGeometry;
-  private readonly skidMat: THREE.MeshBasicMaterial;
+  private readonly skidRearMat: THREE.MeshBasicMaterial;
+  private readonly skidFrontMat: THREE.MeshBasicMaterial;
   private skidCursor = 0;
-  private prevRearL = new THREE.Vector3();
-  private prevRearR = new THREE.Vector3();
+  private readonly prevWheelPos: [THREE.Vector3, THREE.Vector3, THREE.Vector3, THREE.Vector3] = [
+    new THREE.Vector3(),
+    new THREE.Vector3(),
+    new THREE.Vector3(),
+    new THREE.Vector3(),
+  ];
   private hadPrevSkid = false;
 
   // Smoke/spray/spark pool
@@ -131,6 +148,7 @@ export class TrollveiEngine {
   // Controls state
   private keys = new Set<string>();
   private touch: TouchInputState = { ..._zeroTouch };
+  private tiltSteer: number | null = null;
 
   // Game & Physics state
   private phase: GamePhase = 'title';
@@ -148,6 +166,7 @@ export class TrollveiEngine {
   private yaw = 0;
   private yawRate = 0;
   private steerAngle = 0;
+  private currentSlipRad = 0;
   private wheelSpin = 0;
   private bodyRoll = 0;
   private bodyPitch = 0;
@@ -332,11 +351,22 @@ export class TrollveiEngine {
     this.car = createRallyCar(this.textures);
     this.scene.add(this.car.root);
 
-    // Tire skid marks pool
-    this.skidGeo = new THREE.PlaneGeometry(0.28, 1.0);
+    // AWD 4-wheel treaded rubber skid marks pool (separate rear/front opacity for quattro bias)
+    this.skidGeo = new THREE.PlaneGeometry(0.32, 1.0);
     this.skidGeo.rotateX(-Math.PI / 2);
-    this.skidMat = new THREE.MeshBasicMaterial({
-      color: 0x0b0e12,
+    this.skidRearMat = new THREE.MeshBasicMaterial({
+      map: this.textures.skidMarkMap,
+      color: 0x0c0e12,
+      transparent: true,
+      opacity: 0.68,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    this.skidFrontMat = new THREE.MeshBasicMaterial({
+      map: this.textures.skidMarkMap,
+      color: 0x101318,
       transparent: true,
       opacity: 0.48,
       depthWrite: false,
@@ -345,17 +375,17 @@ export class TrollveiEngine {
       polygonOffsetUnits: -2,
     });
     for (let i = 0; i < MAX_SKID_MARKS; i++) {
-      const m = new THREE.Mesh(this.skidGeo, this.skidMat);
+      const m = new THREE.Mesh(this.skidGeo, this.skidRearMat);
       m.visible = false;
       this.scene.add(m);
       this.skidMeshes.push(m);
     }
 
-    // Smoke/spray/spark sprites pool
+    // Billowing volumetric tire smoke / spray / spark sprites pool
     for (let i = 0; i < MAX_SMOKE; i++) {
       const sMat = new THREE.SpriteMaterial({
         map: this.textures.smokeSpriteMap,
-        color: 0xdce4ed,
+        color: 0xebe3d8,
         transparent: true,
         opacity: 0,
         depthWrite: false,
@@ -369,8 +399,12 @@ export class TrollveiEngine {
         age: 0,
         life: 1,
         startScale: 0.5,
-        endScale: 2.2,
+        endScale: 2.8,
         baseOpacity: 0.5,
+        rot: 0,
+        rotSpeed: 0,
+        drag: 1.6,
+        isSpark: false,
         active: false,
       });
     }
@@ -406,10 +440,15 @@ export class TrollveiEngine {
     this.touch = { ...this.touch, ...partial };
   }
 
+  public setTiltSteer(val: number | null): void {
+    this.tiltSteer = val === null ? null : THREE.MathUtils.clamp(val, -1, 1);
+  }
+
   public cycleCamera(): CameraMode {
     const order: CameraMode[] = ['chase', 'low', 'hood'];
     const idx = order.indexOf(this.cameraMode);
     this.cameraMode = order[(idx + 1) % order.length];
+    this.callbacks.onCameraChange?.(this.cameraMode);
     return this.cameraMode;
   }
 
@@ -492,6 +531,7 @@ export class TrollveiEngine {
     this.vz = 0;
     this.yawRate = 0;
     this.steerAngle = 0;
+    this.currentSlipRad = 0;
     this.bodyRoll = 0;
     this.bodyPitch = 0;
     this.manualGear = 1;
@@ -656,10 +696,17 @@ export class TrollveiEngine {
     const right =
       this.keys.has('KeyD') || this.keys.has('ArrowRight') || this.touch.right ? 1 : 0;
     const handbrake = this.keys.has('Space') || this.touch.handbrake ? 1 : 0;
+    const digitalSteer = left - right; // +1 left, -1 right
+    const steer =
+      digitalSteer !== 0
+        ? digitalSteer
+        : this.tiltSteer !== null
+          ? this.tiltSteer
+          : 0;
     return {
       throttle,
       brake,
-      steer: left - right, // +1 left, -1 right
+      steer,
       handbrake,
     };
   }
@@ -1016,9 +1063,9 @@ export class TrollveiEngine {
 
     this.carY = this.queryRes.position.y;
 
-    // Suspension roll/pitch dynamics for tactile rally weight transfer
+    // Suspension roll/pitch dynamics for tactile rally weight transfer (+X squats nose UP under throttle)
     const targetRoll = THREE.MathUtils.clamp(-lateralSpeed * 0.011 - this.yawRate * 0.022, -0.14, 0.14);
-    const targetPitch = THREE.MathUtils.clamp((inp.brake * 0.048 - inp.throttle * 0.032), -0.07, 0.07);
+    const targetPitch = THREE.MathUtils.clamp(inp.throttle * 0.022 - inp.brake * 0.032, -0.055, 0.055);
     this.bodyRoll = THREE.MathUtils.damp(this.bodyRoll, targetRoll, 9, dt);
     this.bodyPitch = THREE.MathUtils.damp(this.bodyPitch, targetPitch, 9, dt);
     this.wheelSpin += (forwardSpeed / 0.35) * dt;
@@ -1033,9 +1080,12 @@ export class TrollveiEngine {
     if (newSpeedKmh > this.topSpeedKmh) this.topSpeedKmh = newSpeedKmh;
 
     const slipRad = newSpeedMs > 2.4 ? Math.atan2(lateralSpeed, Math.max(2.0, Math.abs(forwardSpeed))) : 0;
+    this.currentSlipRad = THREE.MathUtils.damp(this.currentSlipRad, slipRad, 10, dt);
     const slipFullDeg = newSpeedMs > 2.4 ? Math.abs(THREE.MathUtils.radToDeg(Math.atan2(lateralSpeed, forwardSpeed))) : 0;
     const slipDeg = Math.abs(THREE.MathUtils.radToDeg(slipRad));
     const driftingNow = newSpeedKmh > 22 && (slipDeg > 7.5 || (inp.handbrake > 0 && slipDeg > 4.5));
+    const hardBraking = inp.brake > 0 && forwardSpeed > 11;
+    const launchWheelspin = inp.throttle > 0 && activeGear <= 2 && preSpeedKmh < 38 && Math.abs(inp.steer) > 0.1;
 
     if (driftingNow) {
       this.isDrifting = true;
@@ -1060,17 +1110,37 @@ export class TrollveiEngine {
       const pts = slipDeg * (newSpeedKmh * 0.045) * ditchBonus * dt * 1.1;
       this.liveDriftPoints += pts;
 
-      // Drop skid marks & wet spray smoke
-      this.emitSkidMarks();
+      // Drop AWD 4-wheel skid marks & rich billowing smoke plumes
+      this.emitSkidMarks(true, true);
       this.smokeEmitTimer += dt;
-      if (this.smokeEmitTimer >= 0.032) {
+      const emitInterval = this.isSoftwareGl ? 0.048 : 0.024;
+      if (this.smokeEmitTimer >= emitInterval) {
         this.smokeEmitTimer = 0;
-        this.emitDriftSmoke(inDitchZone);
+        const intensity = THREE.MathUtils.clamp(slipDeg / 38, 0.45, 1.25);
+        this.emitDriftSmoke(inDitchZone, intensity, true);
       }
     } else {
       this.isDrifting = false;
       this.liveDriftAngleDeg = 0;
-      this.hadPrevSkid = false;
+
+      if (hardBraking || inp.handbrake > 0) {
+        this.emitSkidMarks(hardBraking, true);
+        this.smokeEmitTimer += dt;
+        if (this.smokeEmitTimer >= 0.045) {
+          this.smokeEmitTimer = 0;
+          this.emitDriftSmoke(inDitchZone, 0.55, hardBraking);
+        }
+      } else if (launchWheelspin) {
+        this.emitSkidMarks(true, true);
+        this.smokeEmitTimer += dt;
+        if (this.smokeEmitTimer >= 0.04) {
+          this.smokeEmitTimer = 0;
+          this.emitDriftSmoke(inDitchZone, 0.6, true);
+        }
+      } else {
+        this.hadPrevSkid = false;
+      }
+
       if (this.driftChainTimer > 0) {
         this.driftChainTimer -= dt;
         if (this.driftChainTimer <= 0 && this.liveDriftPoints > 0) {
@@ -1171,49 +1241,88 @@ export class TrollveiEngine {
     return { gear: 5, rpmRatio: 0.95 };
   }
 
-  private emitSkidMarks(): void {
-    const lNow = _tmpV1.copy(_wheelOffL).applyQuaternion(this.car.root.quaternion).add(this.car.root.position);
-    const rNow = _tmpV2.copy(_wheelOffR).applyQuaternion(this.car.root.quaternion).add(this.car.root.position);
-
-    if (this.hadPrevSkid) {
-      this.placeSkidSegment(this.prevRearL, lNow);
-      this.placeSkidSegment(this.prevRearR, rNow);
+  private emitSkidMarks(includeFront: boolean, includeRear: boolean): void {
+    for (let i = 0; i < 4; i++) {
+      const isFront = i < 2;
+      _tmpV1.copy(_wheelOffs[i]).applyQuaternion(this.car.root.quaternion).add(this.car.root.position);
+      if (this.hadPrevSkid && ((isFront && includeFront) || (!isFront && includeRear))) {
+        this.placeSkidSegment(this.prevWheelPos[i], _tmpV1, isFront);
+      }
+      this.prevWheelPos[i].copy(_tmpV1);
     }
-    this.prevRearL.copy(lNow);
-    this.prevRearR.copy(rNow);
     this.hadPrevSkid = true;
   }
 
-  private placeSkidSegment(a: THREE.Vector3, b: THREE.Vector3): void {
+  private placeSkidSegment(a: THREE.Vector3, b: THREE.Vector3, isFront: boolean): void {
     const dist = a.distanceTo(b);
-    if (dist < 0.25 || dist > 4.5) return;
+    if (dist < 0.16 || dist > 4.5) return;
     const mesh = this.skidMeshes[this.skidCursor];
     this.skidCursor = (this.skidCursor + 1) % MAX_SKID_MARKS;
 
-    mesh.position.set((a.x + b.x) * 0.5, (a.y + b.y) * 0.5 + 0.04, (a.z + b.z) * 0.5);
-    const angle = Math.atan2(b.x - a.x, b.z - a.z);
-    mesh.rotation.set(0, angle, 0);
-    mesh.scale.set(1, 1, dist + 0.08);
+    mesh.material = isFront ? this.skidFrontMat : this.skidRearMat;
+    mesh.position.set(
+      (a.x + b.x) * 0.5 + this.visualNormal.x * 0.032,
+      (a.y + b.y) * 0.5 + this.visualNormal.y * 0.032,
+      (a.z + b.z) * 0.5 + this.visualNormal.z * 0.032,
+    );
+    _skidDir.subVectors(b, a);
+    const angle = Math.atan2(_skidDir.x, _skidDir.z);
+    _skidAlign.setFromUnitVectors(_up, this.visualNormal);
+    _skidYaw.setFromAxisAngle(_up, angle);
+    _skidQuat.copy(_skidAlign).multiply(_skidYaw);
+    mesh.quaternion.copy(_skidQuat);
+
+    // Rear RS6 tires are slightly wider than front tires for authentic widebody rubber tracks
+    const widthScale = isFront ? 0.88 : 1.04;
+    mesh.scale.set(widthScale, 1, dist + 0.12);
     mesh.visible = true;
   }
 
-  private emitDriftSmoke(isGravel: boolean): void {
-    for (const off of [_wheelOffL, _wheelOffR]) {
+  private emitDriftSmoke(isGravel: boolean, intensity: number, includeFront: boolean): void {
+    // Emit from rear wheels always, plus lighter plumes from front wheels (quattro 4x4 AWD!)
+    const startIdx = includeFront ? 0 : 2;
+    for (let i = startIdx; i < 4; i++) {
+      const isFront = i < 2;
       const p = this.smokePool[this.smokeCursor];
       this.smokeCursor = (this.smokeCursor + 1) % MAX_SMOKE;
-      const wp = _tmpV1.copy(off).applyQuaternion(this.car.root.quaternion).add(this.car.root.position);
-      p.sprite.position.set(wp.x, wp.y + 0.22, wp.z);
+      const wp = _tmpV1.copy(_wheelOffs[i]).applyQuaternion(this.car.root.quaternion).add(this.car.root.position);
+      const sideSign = i % 2 === 0 ? -1 : 1;
+
+      p.sprite.position.set(
+        wp.x + (Math.random() - 0.5) * 0.24,
+        wp.y + (isFront ? 0.18 : 0.22),
+        wp.z + (Math.random() - 0.5) * 0.24,
+      );
       const mat = p.sprite.material as THREE.SpriteMaterial;
-      mat.color.setHex(isGravel ? 0x9b8262 : 0xdde5ee);
-      p.vel.set((Math.random() - 0.5) * 1.6, 1.1 + Math.random() * 1.2, (Math.random() - 0.5) * 1.6);
+      if (isGravel) {
+        mat.color.setHex(Math.random() > 0.4 ? 0x9b8262 : 0x7c674d);
+      } else {
+        // Warm golden-hour sunlit haze mixed with crisp cool tire smoke
+        mat.color.setHex(Math.random() > 0.45 ? 0xf2e6d8 : 0xd5dce6);
+      }
+      p.rot = Math.random() * Math.PI * 2;
+      p.rotSpeed = (Math.random() - 0.5) * 1.9;
+      mat.rotation = p.rot;
+
+      // Inherit subtle car wake + kick outward past flared RS6 arches + curl gently upward
+      const kickOut = isFront ? 1.05 : 1.75;
+      _tmpV2.set(Math.cos(this.yaw) * sideSign * kickOut, 0.95 + Math.random() * 1.15, -Math.sin(this.yaw) * sideSign * kickOut);
+      p.vel.set(
+        this.vx * 0.16 + _tmpV2.x + (Math.random() - 0.5) * 1.35,
+        _tmpV2.y,
+        this.vz * 0.16 + _tmpV2.z + (Math.random() - 0.5) * 1.35,
+      );
+      p.drag = isGravel ? 2.1 : 1.45;
       p.age = 0;
-      p.life = 0.55 + Math.random() * 0.35;
-      p.startScale = 0.65;
-      p.endScale = isGravel ? 1.9 : 2.9;
-      p.baseOpacity = isGravel ? 0.55 : 0.42;
+      p.life = isFront ? 0.72 + Math.random() * 0.38 : 1.05 + Math.random() * 0.55;
+      p.startScale = isFront ? 0.52 : 0.72;
+      p.endScale = (isGravel ? 2.6 : isFront ? 2.9 : 4.2) * (0.82 + intensity * 0.32);
+      p.baseOpacity = (isGravel ? 0.52 : isFront ? 0.32 : 0.46) * Math.min(1.15, 0.75 + intensity * 0.35);
+      p.isSpark = false;
       p.active = true;
       p.sprite.visible = true;
       p.sprite.scale.setScalar(p.startScale);
+      mat.opacity = 0;
     }
   }
 
@@ -1224,12 +1333,17 @@ export class TrollveiEngine {
       p.sprite.position.set(x, y, z);
       const mat = p.sprite.material as THREE.SpriteMaterial;
       mat.color.setHex(0xffb703);
-      p.vel.set((Math.random() - 0.5) * 8, 2.5 + Math.random() * 4.5, (Math.random() - 0.5) * 8);
+      mat.rotation = 0;
+      p.vel.set((Math.random() - 0.5) * 8.5, 2.6 + Math.random() * 4.8, (Math.random() - 0.5) * 8.5);
+      p.drag = 0.6;
       p.age = 0;
       p.life = 0.25 + Math.random() * 0.18;
       p.startScale = 0.42;
-      p.endScale = 0.1;
+      p.endScale = 0.08;
       p.baseOpacity = 0.95;
+      p.rot = 0;
+      p.rotSpeed = 0;
+      p.isSpark = true;
       p.active = true;
       p.sprite.visible = true;
     }
@@ -1246,11 +1360,30 @@ export class TrollveiEngine {
         continue;
       }
       const u = p.age / p.life;
+      const mat = p.sprite.material as THREE.SpriteMaterial;
       p.sprite.position.addScaledVector(p.vel, dt);
-      p.vel.y -= dt * 0.6;
-      const sc = THREE.MathUtils.lerp(p.startScale, p.endScale, u);
-      p.sprite.scale.setScalar(sc);
-      (p.sprite.material as THREE.SpriteMaterial).opacity = p.baseOpacity * (1 - u);
+      const damp = Math.exp(-p.drag * dt);
+      p.vel.x *= damp;
+      p.vel.z *= damp;
+
+      if (p.isSpark) {
+        p.vel.y -= dt * 9.2;
+        const sc = THREE.MathUtils.lerp(p.startScale, p.endScale, u);
+        p.sprite.scale.setScalar(sc);
+        mat.opacity = p.baseOpacity * (1 - u);
+      } else {
+        // Buoyant tire smoke lifts gently while expanding smoothly with slow curling spin
+        p.vel.y = p.vel.y * Math.exp(-0.9 * dt) + dt * 0.35;
+        p.rot += p.rotSpeed * dt;
+        mat.rotation = p.rot;
+        const expand = 1 - Math.pow(1 - u, 2.1); // rapid billowing near wheel, mellow drift aloft
+        const sc = THREE.MathUtils.lerp(p.startScale, p.endScale, expand);
+        p.sprite.scale.setScalar(sc);
+        // Smooth fade-in at tire contact patch + long billowing fade-out
+        const fadeIn = Math.min(1, u / 0.14);
+        const fadeOut = Math.pow(1 - u, 1.55);
+        mat.opacity = p.baseOpacity * fadeIn * fadeOut;
+      }
     }
   }
 
@@ -1279,6 +1412,9 @@ export class TrollveiEngine {
     for (const w of this.car.wheelSpinMeshes) {
       w.rotation.x = -this.wheelSpin;
     }
+
+    // Animate interior RS steering wheel, driver arms/hands, and helmet look angle
+    this.car.updateDriver(this.steerAngle, this.currentSlipRad, this.bodyRoll);
 
     // Keep contact shadow flush against ground beneath body
     this.car.contactShadow.position.set(0, 0.055, 0);
@@ -1436,7 +1572,8 @@ export class TrollveiEngine {
     this.composer?.dispose();
     this.composerTarget?.dispose();
     this.skidGeo.dispose();
-    this.skidMat.dispose();
+    this.skidRearMat.dispose();
+    this.skidFrontMat.dispose();
     for (const p of this.smokePool) {
       p.sprite.material.dispose();
     }
