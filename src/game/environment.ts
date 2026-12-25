@@ -233,14 +233,13 @@ export function buildNordicEnvironment(
   const roadMat = keep(
     new THREE.MeshPhysicalMaterial({
       map: textures.asphaltMap,
-      roughnessMap: textures.asphaltRoughnessMap,
       bumpMap: textures.asphaltBumpMap,
-      bumpScale: 0.05,
-      roughness: 0.46,
-      metalness: 0.18,
-      clearcoat: 0.82,
-      clearcoatRoughness: 0.14,
-      envMapIntensity: 1.85,
+      bumpScale: 0.09,
+      roughness: 0.93,
+      metalness: 0.0,
+      clearcoat: 0,
+      clearcoatRoughness: 1,
+      envMapIntensity: 0.35,
     }),
   );
 
@@ -387,7 +386,9 @@ export function buildNordicEnvironment(
         #include <fog_fragment>`,
       );
   };
-  roadMat.customProgramCacheKey = () => 'mountain-drift-wet-road-v3';
+  // Dry asphalt: the wet puddle and reflection shader above is switched off
+  roadMat.onBeforeCompile = () => {};
+  roadMat.customProgramCacheKey = () => 'mountain-drift-dry-road';
 
   const roadMesh = new THREE.Mesh(roadGeo, roadMat);
   roadMesh.receiveShadow = !isSoftwareGl;

@@ -78,7 +78,7 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
   const bctx = bumpCanvas.getContext('2d')!;
 
   // Dark damp slate base
-  rctx.fillStyle = '#252a31';
+  rctx.fillStyle = '#45474a';
   rctx.fillRect(0, 0, w, h);
 
   // Damp asphalt baseline roughness (mid-high sheen for Trollvei 84 wet tarmac)
@@ -112,38 +112,13 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
     const x = rand() * w;
     const y = rand() * h;
     const sz = 1 + rand() * 2.1;
-    const v = 30 + Math.floor(rand() * 34);
-    rctx.fillStyle = `rgb(${v},${v + 3},${v + 8})`;
+    const v = 46 + Math.floor(rand() * 44);
+    rctx.fillStyle = `rgb(${v},${v + 1},${v + 3})`;
     rctx.fillRect(x, y, sz, sz);
 
     const bv = 100 + Math.floor(rand() * 55);
     bctx.fillStyle = `rgb(${bv},${bv},${bv})`;
     bctx.fillRect(x, y, sz, sz);
-  }
-
-  // Mirror-like puddles along shoulders & bends
-  for (let i = 0; i < 18; i++) {
-    const px = rand() * w;
-    const py = rand() * h;
-    const rx = 18 + rand() * 54;
-    const ry = 28 + rand() * 90;
-    const pgrad = gctx.createRadialGradient(px, py, 2, px, py, Math.max(rx, ry));
-    pgrad.addColorStop(0, 'rgba(10, 10, 10, 0.92)');
-    pgrad.addColorStop(0.6, 'rgba(22, 22, 22, 0.65)');
-    pgrad.addColorStop(1, 'rgba(90, 90, 90, 0)');
-    gctx.fillStyle = pgrad;
-    gctx.beginPath();
-    gctx.ellipse(px, py, rx, ry, 0, 0, Math.PI * 2);
-    gctx.fill();
-
-    // Darken puddle patch slightly on albedo
-    const agrad = rctx.createRadialGradient(px, py, 2, px, py, Math.max(rx, ry));
-    agrad.addColorStop(0, 'rgba(12, 16, 22, 0.48)');
-    agrad.addColorStop(1, 'rgba(12, 16, 22, 0)');
-    rctx.fillStyle = agrad;
-    rctx.beginPath();
-    rctx.ellipse(px, py, rx, ry, 0, 0, Math.PI * 2);
-    rctx.fill();
   }
 
   // Subtle asphalt crack lines
