@@ -18,7 +18,6 @@ import {
 import { TrollveiEngine } from './game/engine';
 import type { AssistMode, CameraMode, HudSnapshot, MinimapPoint, RunResult, TransmissionMode } from './game/types';
 import { formatRaceTime, formatScore } from './game/format';
-import { useTiltSteering } from './hooks/useTiltSteering';
 import { LeaderboardModal } from './components/LeaderboardModal';
 import { FinishPanel } from './components/FinishPanel';
 import {
@@ -244,11 +243,6 @@ export default function App() {
     [],
   );
 
-  const handleTiltSteer = useCallback((val: number | null) => {
-    engineRef.current?.setTiltSteer(val);
-  }, []);
-
-  const tilt = useTiltSteering(handleTiltSteer);
 
   const minimapPolyline = useMemo(() => {
     if (minimapPts.length === 0) return '';
@@ -600,37 +594,6 @@ export default function App() {
                   </div>
                 </div>
 
-                {tilt.supported && (
-                  <div className="space-y-1 pt-1 border-t border-white/10">
-                    <span className="text-[11px] font-medium text-slate-400 block">Phone Tilt</span>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        onClick={() => void tilt.toggle()}
-                        className={`flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded border transition cursor-pointer ${
-                          tilt.enabled
-                            ? 'border-amber-400 bg-amber-500 text-slate-950'
-                            : 'border-white/12 bg-slate-950/60 text-slate-200 hover:border-amber-400/50'
-                        }`}
-                      >
-                        <Smartphone className="w-3.5 h-3.5" />
-                        {tilt.enabled ? 'On' : 'Off'}
-                      </button>
-                      {tilt.enabled && (
-                        <button
-                          onClick={tilt.recenter}
-                          className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded border border-white/15 bg-slate-950/60 text-slate-200 hover:border-amber-400/50 transition cursor-pointer"
-                          title="Re-center neutral tilt"
-                        >
-                          <Crosshair className="w-3.5 h-3.5" />
-                          Center
-                        </button>
-                      )}
-                    </div>
-                    {tilt.error && (
-                      <p className="text-[11px] text-rose-300 leading-snug">{tilt.error}</p>
-                    )}
-                  </div>
-                )}
               </div>
             )}
 
@@ -739,56 +702,6 @@ export default function App() {
           {/* Mobile Touch Controls */}
           <div className="pointer-events-auto flex md:hidden items-end justify-between w-full px-4 pb-4 absolute bottom-0 left-0">
             <div className="flex flex-col items-start gap-2">
-              {tilt.error && (
-                <span className="rounded border border-rose-500/40 bg-[#0f161d]/90 px-2 py-0.5 text-[11px] text-rose-300 max-w-[190px] leading-tight">
-                  {tilt.error}
-                </span>
-              )}
-              {tilt.supported && (
-                <div className="flex items-center gap-1.5">
-                  <button
-                    onClick={() => void tilt.toggle()}
-                    className={`h-8 px-2.5 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1.5 transition cursor-pointer ${
-                      tilt.enabled
-                        ? 'border-amber-400 bg-amber-500 text-slate-950'
-                        : 'border-white/20 bg-[#0f161d]/84 text-slate-200'
-                    }`}
-                    aria-label={tilt.enabled ? 'Disable tilt steering' : 'Enable tilt steering'}
-                  >
-                    <Smartphone className="w-3.5 h-3.5" />
-                    {tilt.enabled ? 'Tilt On' : 'Tilt'}
-                  </button>
-                  {tilt.enabled && (
-                    <button
-                      onClick={tilt.recenter}
-                      className="h-8 px-2 rounded-lg border border-white/20 bg-[#0f161d]/84 text-[11px] font-semibold text-slate-200 inline-flex items-center gap-1 cursor-pointer active:bg-amber-500/30"
-                      aria-label="Re-center steering"
-                    >
-                      <Crosshair className="w-3.5 h-3.5" />
-                      Center
-                    </button>
-                  )}
-                </div>
-              )}
-
-              {tilt.enabled ? (
-                <div className="w-[120px] h-10 rounded-xl border border-amber-400/40 bg-[#0f161d]/82 px-2.5 flex flex-col justify-center gap-1">
-                  <div className="relative h-2 w-full rounded-full bg-slate-800 overflow-hidden">
-                    <div className="absolute left-1/2 top-0 bottom-0 w-px bg-white/40 -translate-x-1/2" />
-                    <div
-                      className="absolute top-0 bottom-0 w-2.5 rounded-full bg-amber-400 -translate-x-1/2 transition-transform duration-75"
-                      style={{
-                        left: `${50 - tilt.tiltValue * 44}%`,
-                      }}
-                    />
-                  </div>
-                  <div className="flex justify-between text-[9px] font-medium text-slate-400 leading-none">
-                    <span>L</span>
-                    <span>TILT</span>
-                    <span>R</span>
-                  </div>
-                </div>
-              ) : (
                 <div className="flex items-center gap-2">
                   <button
                     onPointerDown={() => setTouch('left', true)}
@@ -811,7 +724,6 @@ export default function App() {
                     <ChevronRight className="w-7 h-7" />
                   </button>
                 </div>
-              )}
             </div>
 
             <div className="flex flex-col items-end gap-2 mb-20">
