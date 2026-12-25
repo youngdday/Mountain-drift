@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import type { ProceduralTextures } from './textures';
 
+import type { CarStyleConfig } from './types';
+
 export interface RallyCarRig {
   root: THREE.Group;
   body: THREE.Group;
@@ -14,6 +16,8 @@ export interface RallyCarRig {
   headlightBeams: THREE.Mesh[];
   contactShadow: THREE.Mesh;
   updateDriver: (steerAngle: number, slipRad: number, bodyRoll: number) => void;
+  applyStyle: (style: CarStyleConfig) => void;
+  setNightHeadlights: (mode: 'sunset' | 'day' | 'night') => void;
   dispose: () => void;
 }
 
@@ -1029,6 +1033,29 @@ export function createRallyCar(textures: ProceduralTextures): RallyCarRig {
   contactShadow.position.set(0, 0.055, 0);
   root.add(contactShadow);
 
+  const applyStyle = (style: CarStyleConfig) => {
+    nardoPaintMat.color.setHex(style.paintHex);
+    nardoPaintMat.metalness = style.paintMetalness;
+    nardoPaintMat.roughness = style.paintRoughness;
+    rimFaceMat.color.setHex(style.rimHex);
+    rimInnerMat.color.setHex(style.innerRimHex);
+    caliperMat.color.setHex(style.caliperHex);
+  };
+
+  const setNightHeadlights = (mode: 'sunset' | 'day' | 'night') => {
+    const isNight = mode === 'night';
+    const isDay = mode === 'day';
+    headlightLeft.intensity = isNight ? 18 : isDay ? 0 : 4.5;
+    headlightRight.intensity = isNight ? 18 : isDay ? 0 : 4.5;
+    headlightLeft.distance = isNight ? 110 : 42;
+    headlightRight.distance = isNight ? 110 : 42;
+    outerBeamMat.uniforms.uOpacity.value = isNight ? 0.24 : isDay ? 0.0 : 0.115;
+    innerBeamMat.uniforms.uOpacity.value = isNight ? 0.28 : isDay ? 0.0 : 0.14;
+    headlightBeams.forEach((b) => {
+      b.visible = !isDay;
+    });
+  };
+
   return {
     root,
     body,
@@ -1042,8 +1069,157 @@ export function createRallyCar(textures: ProceduralTextures): RallyCarRig {
     headlightBeams,
     contactShadow,
     updateDriver,
+    applyStyle,
+    setNightHeadlights,
     dispose: () => {
       disposables.forEach((d) => d.dispose());
     },
+  };
+}
+
+export interface GhostCarRig {
+  root: THREE.Group;
+  body: THREE.Group;
+  dispose: () => void;
+}
+
+export function createGhostCar(source: RallyCarRig): GhostCarRig {
+  const disposables: { dispose: () => void }[] = [];
+  const keep = <T extends { dispose: () => void }>(item: T): T => {
+    disposables.push(item);
+    return item;
+  };
+
+  // Silky translucent cyan-blue Fresnel hologram shader — follows every sculpted RS6 curve with zero blocky edges!
+  const ghostBodyMat = keep(
+    new THREE.ShaderMaterial({
+      uniforms: {
+        uColor: { value: new THREE.Color(0x38bdf8) },
+        uRimColor: { value: new THREE.Color(0xbae6fd) },
+        uBaseAlpha: { value: 0.1 },
+        uRimAlpha: { value: 0.56 },
+      },
+      vertexShader: `
+        varying vec3 vNormalView;
+        varying vec3 vViewDir;
+        void main() {
+          vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+          vNormalView = normalize(normalMatrix * normal);
+          vViewDir = normalize(-mvPos.xyz);
+          gl_Position = projectionMatrix * mvPos;
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uColor;
+        uniform vec3 uRimColor;
+        uniform float uBaseAlpha;
+        uniform float uRimAlpha;
+        varying vec3 vNormalView;
+        varying vec3 vViewDir;
+        void main() {
+          float ndv = abs(dot(normalize(vNormalView), normalize(vViewDir)));
+          float fresnel = pow(1.0 - clamp(ndv, 0.0, 1.0), 2.15);
+          vec3 col = mix(uColor, uRimColor, fresnel * 0.85);
+          float alpha = mix(uBaseAlpha, uRimAlpha, fresnel);
+          gl_FragColor = vec4(col, alpha);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.FrontSide,
+    }),
+  );
+
+  // Softer translucent shader for wheels so arches stay crisp & readable
+  const ghostWheelMat = keep(
+    new THREE.ShaderMaterial({
+      uniforms: {
+        uColor: { value: new THREE.Color(0x0ea5e9) },
+        uRimColor: { value: new THREE.Color(0x7dd3fc) },
+        uBaseAlpha: { value: 0.14 },
+        uRimAlpha: { value: 0.42 },
+      },
+      vertexShader: ghostBodyMat.vertexShader,
+      fragmentShader: ghostBodyMat.fragmentShader,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.FrontSide,
+    }),
+  );
+
+  // Crisp glowing lightbar accent for easy tracking ahead at sunset, day, and night
+  const ghostTailMat = keep(
+    new THREE.MeshBasicMaterial({
+      color: 0x7dd3fc,
+      transparent: true,
+      opacity: 0.82,
+      depthWrite: false,
+    }),
+  );
+
+  const skipSet = new Set<THREE.Object3D>([
+    source.headlightLeft,
+    source.headlightLeft.target,
+    source.headlightRight,
+    source.headlightRight.target,
+    source.contactShadow,
+    ...source.headlightBeams,
+    ...source.exhaustFlames,
+  ]);
+  const wheelSet = new Set<THREE.Object3D>(source.wheelSpinMeshes);
+
+  const cloneRecursive = (node: THREE.Object3D, inWheel: boolean): THREE.Object3D | null => {
+    if (skipSet.has(node)) return null;
+    if (node instanceof THREE.Light || node instanceof THREE.Sprite) return null;
+
+    let copy: THREE.Object3D;
+    if (node instanceof THREE.Mesh) {
+      const origMat = node.material;
+      const isTail =
+        origMat === source.tailLightMat || origMat === source.brakeLightMat;
+      const targetMat = isTail ? ghostTailMat : inWheel ? ghostWheelMat : ghostBodyMat;
+      const meshCopy = new THREE.Mesh(node.geometry, targetMat);
+      meshCopy.castShadow = false;
+      meshCopy.receiveShadow = false;
+      meshCopy.renderOrder = isTail ? 6 : 5;
+      copy = meshCopy;
+    } else if (node instanceof THREE.Group) {
+      copy = new THREE.Group();
+    } else {
+      return null;
+    }
+
+    copy.position.copy(node.position);
+    copy.quaternion.copy(node.quaternion);
+    copy.scale.copy(node.scale);
+
+    const nextInWheel = inWheel || wheelSet.has(node);
+    for (const child of node.children) {
+      const clonedChild = cloneRecursive(child, nextInWheel);
+      if (clonedChild) {
+        copy.add(clonedChild);
+      }
+    }
+    return copy;
+  };
+
+  const root = new THREE.Group();
+  let body = new THREE.Group();
+
+  for (const child of source.root.children) {
+    if (skipSet.has(child)) continue;
+    const cloned = cloneRecursive(child, wheelSet.has(child));
+    if (!cloned) continue;
+    if (child === source.body && cloned instanceof THREE.Group) {
+      body = cloned;
+    }
+    root.add(cloned);
+  }
+
+  root.visible = false;
+  return {
+    root,
+    body,
+    dispose: () => disposables.forEach((d) => d.dispose()),
   };
 }

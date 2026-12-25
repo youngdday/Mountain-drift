@@ -14,12 +14,47 @@ import {
   SlidersHorizontal,
   Smartphone,
   Crosshair,
+  Wrench,
+  Coins,
+  Ghost,
+  Home,
 } from 'lucide-react';
 import { TrollveiEngine } from './game/engine';
-import type { AssistMode, CameraMode, HudSnapshot, MinimapPoint, RunResult, TransmissionMode } from './game/types';
+import {
+  CHALLENGES,
+  DIRECTION_OPTIONS,
+  WEATHER_OPTIONS,
+  computeRunCredits,
+  getCaliperOption,
+  getCarPreset,
+  getPaintOption,
+  getRimOption,
+  type ChallengeDef,
+} from './game/catalog';
+import {
+  loadGhostRecording,
+  loadSaveState,
+  persistSaveState,
+  saveGhostRecording,
+  type PlayerSaveState,
+} from './game/storage';
+import { cgRequestRewardedAd, initCrazyGamesSDK } from './game/crazygames';
+import type {
+  AssistMode,
+  CameraMode,
+  CarId,
+  HudSnapshot,
+  MinimapPoint,
+  RunResult,
+  TrackDirection,
+  TransmissionMode,
+  WeatherMode,
+} from './game/types';
 import { formatRaceTime, formatScore } from './game/format';
 import { LeaderboardModal } from './components/LeaderboardModal';
 import { FinishPanel } from './components/FinishPanel';
+import { GarageModal } from './components/GarageModal';
+import { useTiltSteering } from './hooks/useTiltSteering';
 import {
   fetchLockedDriverProfile,
   getCachedLockedProfile,
@@ -40,6 +75,8 @@ const INITIAL_HUD: HudSnapshot = {
   maxCombo: 1,
   isDrifting: false,
   isDitchHooking: false,
+  isInDriftZone: false,
+  driftZoneName: null,
   cleanRun: true,
   progress: 0,
   distanceMeters: 0,
@@ -53,6 +90,12 @@ const INITIAL_HUD: HudSnapshot = {
   carHeadingRad: 0,
   nextTurnDir: 'straight',
   nextTurnSeverity: 0,
+  splitFlashText: null,
+  splitDeltaMs: null,
+  splitFlashTimer: 0,
+  ghostActive: false,
+  weatherMode: 'sunset',
+  direction: 'downhill',
 };
 
 const CAM_LABELS: Record<CameraMode, string> = {
@@ -61,8 +104,6 @@ const CAM_LABELS: Record<CameraMode, string> = {
   hood: 'Camera: Hood',
 };
 
-const STORAGE_BEST_TIME = 'mountain_drift_best_time_ms';
-const STORAGE_BEST_DRIFT = 'mountain_drift_best_drift_score';
 const STORAGE_TRANSMISSION = 'mountain_drift_transmission';
 const STORAGE_ASSIST = 'mountain_drift_assist';
 
@@ -77,6 +118,17 @@ export default function App() {
   const [dockOpen, setDockOpen] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [webglLost, setWebglLost] = useState(false);
+  const [crazyGamesReady, setCrazyGamesReady] = useState(false);
+
+  const [save, setSave] = useState<PlayerSaveState>(() => loadSaveState());
+  const saveRef = useRef(save);
+  saveRef.current = save;
+
+  const [garageOpen, setGarageOpen] = useState(false);
+  const [earnedCredits, setEarnedCredits] = useState(0);
+  const [challengeCredits, setChallengeCredits] = useState(0);
+  const [newlyCompleted, setNewlyCompleted] = useState<ChallengeDef[]>([]);
+  const [doubleClaimed, setDoubleClaimed] = useState(false);
 
   const [transmissionMode, setTransmissionMode] = useState<TransmissionMode>(() => {
     try {
@@ -103,28 +155,50 @@ export default function App() {
   const [highlightEntryId, setHighlightEntryId] = useState<string | null>(null);
   const [finishResult, setFinishResult] = useState<RunResult | null>(null);
 
-  const [bestTimeMs, setBestTimeMs] = useState<number | null>(() => {
-    try {
-      const v = localStorage.getItem(STORAGE_BEST_TIME);
-      return v ? Number(v) : null;
-    } catch {
-      return null;
-    }
-  });
-  const [bestDriftScore, setBestDriftScore] = useState<number | null>(() => {
-    try {
-      const v = localStorage.getItem(STORAGE_BEST_DRIFT);
-      return v ? Number(v) : null;
-    } catch {
-      return null;
-    }
-  });
+  // Mobile tilt steering hook
+  const handleTiltSteer = useCallback((val: number | null) => {
+    engineRef.current?.setTiltSteer(val);
+  }, []);
+  const tilt = useTiltSteering(handleTiltSteer);
 
-  // Hydrate locked driver profile from Firestore once on startup
+  const updateSave = useCallback((updater: (prev: PlayerSaveState) => PlayerSaveState) => {
+    setSave((prev) => {
+      const next = updater(prev);
+      persistSaveState(next);
+      return next;
+    });
+  }, []);
+
+  const syncEngineBuild = useCallback((engine: TrollveiEngine, state: PlayerSaveState) => {
+    const carPreset = getCarPreset(state.selectedCar);
+    const paint = getPaintOption(state.selectedPaint);
+    const rim = getRimOption(state.selectedRim);
+    const caliper = getCaliperOption(state.selectedCaliper);
+
+    engine.setCarTuning(carPreset.tuning);
+    engine.setCarStyle({
+      paintHex: paint.hex,
+      paintMetalness: paint.metalness,
+      paintRoughness: paint.roughness,
+      rimHex: rim.hex,
+      innerRimHex: rim.innerHex,
+      caliperHex: caliper.hex,
+    });
+    engine.setWeatherMode(state.weatherMode);
+    engine.setDirection(state.direction);
+    engine.setGhostEnabled(state.ghostEnabled);
+    engine.setGhostData(loadGhostRecording(state.direction));
+    engine.setBestSplits(state.bestSplits[state.direction] ?? null);
+  }, []);
+
+  // Hydrate locked driver profile & optional CrazyGames SDK
   useEffect(() => {
     let active = true;
     fetchLockedDriverProfile().then((profile) => {
       if (active && profile) setLockedProfile(profile);
+    });
+    initCrazyGamesSDK().then((ready) => {
+      if (active && ready) setCrazyGamesReady(true);
     });
     return () => {
       active = false;
@@ -142,23 +216,55 @@ export default function App() {
       },
       onFinish: (result) => {
         setFinishResult(result);
-        setBestTimeMs((prev) => {
-          const next = prev === null ? result.timeMs : Math.min(prev, result.timeMs);
-          try {
-            localStorage.setItem(STORAGE_BEST_TIME, String(next));
-          } catch {
-            // noop
+        setDoubleClaimed(false);
+
+        const baseCredits = computeRunCredits(result);
+        const curSave = saveRef.current;
+        const freshChallenges = CHALLENGES.filter(
+          (ch) => !curSave.completedChallenges.includes(ch.id) && ch.check(result),
+        );
+        const chBonus = freshChallenges.reduce((sum, ch) => sum + ch.reward, 0);
+        setEarnedCredits(baseCredits);
+        setChallengeCredits(chBonus);
+        setNewlyCompleted(freshChallenges);
+
+        const prevBestTime = curSave.bestTimes[result.direction];
+        const beatTime = typeof prevBestTime !== 'number' || result.timeMs < prevBestTime;
+        if (beatTime) {
+          const recording = engine.getLastGhostRecording();
+          if (recording.length >= 4) {
+            saveGhostRecording(result.direction, recording);
+            engine.setGhostData(recording);
           }
-          return next;
-        });
-        setBestDriftScore((prev) => {
-          const next = prev === null ? result.driftScore : Math.max(prev, result.driftScore);
-          try {
-            localStorage.setItem(STORAGE_BEST_DRIFT, String(next));
-          } catch {
-            // noop
+          if (result.splitsMs.length > 0) {
+            engine.setBestSplits(result.splitsMs);
           }
-          return next;
+        }
+
+        updateSave((prev) => {
+          const oldBestT = prev.bestTimes[result.direction];
+          const oldBestD = prev.bestDrifts[result.direction];
+          const isNewBestTime = typeof oldBestT !== 'number' || result.timeMs < oldBestT;
+          return {
+            ...prev,
+            credits: prev.credits + baseCredits + chBonus,
+            completedChallenges: [
+              ...prev.completedChallenges,
+              ...freshChallenges.map((c) => c.id),
+            ],
+            bestTimes: {
+              ...prev.bestTimes,
+              [result.direction]: isNewBestTime ? result.timeMs : oldBestT,
+            },
+            bestDrifts: {
+              ...prev.bestDrifts,
+              [result.direction]:
+                typeof oldBestD !== 'number' ? result.driftScore : Math.max(oldBestD, result.driftScore),
+            },
+            bestSplits: isNewBestTime && result.splitsMs.length > 0
+              ? { ...prev.bestSplits, [result.direction]: result.splitsMs }
+              : prev.bestSplits,
+          };
         });
       },
       onCameraChange: (mode) => {
@@ -172,13 +278,14 @@ export default function App() {
     engineRef.current = engine;
     engine.setTransmissionMode(transmissionMode);
     engine.setAssistMode(assistMode);
+    syncEngineBuild(engine, saveRef.current);
     setMinimapPts(engine.getMinimapPoints());
 
     return () => {
       engine.dispose();
       engineRef.current = null;
     };
-  }, []);
+  }, [syncEngineBuild, updateSave]);
 
   const handleSelectTransmission = useCallback((mode: TransmissionMode) => {
     setTransmissionMode(mode);
@@ -200,6 +307,154 @@ export default function App() {
     }
   }, []);
 
+  const handleSelectWeather = useCallback(
+    (mode: WeatherMode) => {
+      engineRef.current?.setWeatherMode(mode);
+      updateSave((prev) => ({ ...prev, weatherMode: mode }));
+    },
+    [updateSave],
+  );
+
+  const handleSelectDirection = useCallback(
+    (dir: TrackDirection) => {
+      const engine = engineRef.current;
+      if (engine) {
+        engine.setDirection(dir);
+        engine.setGhostData(loadGhostRecording(dir));
+        engine.setBestSplits(saveRef.current.bestSplits[dir] ?? null);
+      }
+      updateSave((prev) => ({ ...prev, direction: dir }));
+    },
+    [updateSave],
+  );
+
+  const handleToggleGhost = useCallback(() => {
+    updateSave((prev) => {
+      const next = !prev.ghostEnabled;
+      engineRef.current?.setGhostEnabled(next);
+      return { ...prev, ghostEnabled: next };
+    });
+  }, [updateSave]);
+
+  const handleSelectOrBuyCar = useCallback(
+    (id: CarId) => {
+      const preset = getCarPreset(id);
+      updateSave((prev) => {
+        const owned = prev.unlockedCars.includes(id);
+        if (!owned && prev.credits < preset.cost) return prev;
+        const next: PlayerSaveState = {
+          ...prev,
+          credits: owned ? prev.credits : prev.credits - preset.cost,
+          unlockedCars: owned ? prev.unlockedCars : [...prev.unlockedCars, id],
+          selectedCar: id,
+        };
+        engineRef.current?.setCarTuning(preset.tuning);
+        return next;
+      });
+    },
+    [updateSave],
+  );
+
+  const handleSelectOrBuyPaint = useCallback(
+    (id: string) => {
+      const opt = getPaintOption(id);
+      updateSave((prev) => {
+        const owned = prev.unlockedPaints.includes(id);
+        if (!owned && prev.credits < opt.cost) return prev;
+        const rim = getRimOption(prev.selectedRim);
+        const caliper = getCaliperOption(prev.selectedCaliper);
+        engineRef.current?.setCarStyle({
+          paintHex: opt.hex,
+          paintMetalness: opt.metalness,
+          paintRoughness: opt.roughness,
+          rimHex: rim.hex,
+          innerRimHex: rim.innerHex,
+          caliperHex: caliper.hex,
+        });
+        return {
+          ...prev,
+          credits: owned ? prev.credits : prev.credits - opt.cost,
+          unlockedPaints: owned ? prev.unlockedPaints : [...prev.unlockedPaints, id],
+          selectedPaint: id,
+        };
+      });
+    },
+    [updateSave],
+  );
+
+  const handleSelectOrBuyRim = useCallback(
+    (id: string) => {
+      const opt = getRimOption(id);
+      updateSave((prev) => {
+        const owned = prev.unlockedRims.includes(id);
+        if (!owned && prev.credits < opt.cost) return prev;
+        const paint = getPaintOption(prev.selectedPaint);
+        const caliper = getCaliperOption(prev.selectedCaliper);
+        engineRef.current?.setCarStyle({
+          paintHex: paint.hex,
+          paintMetalness: paint.metalness,
+          paintRoughness: paint.roughness,
+          rimHex: opt.hex,
+          innerRimHex: opt.innerHex,
+          caliperHex: caliper.hex,
+        });
+        return {
+          ...prev,
+          credits: owned ? prev.credits : prev.credits - opt.cost,
+          unlockedRims: owned ? prev.unlockedRims : [...prev.unlockedRims, id],
+          selectedRim: id,
+        };
+      });
+    },
+    [updateSave],
+  );
+
+  const handleSelectOrBuyCaliper = useCallback(
+    (id: string) => {
+      const opt = getCaliperOption(id);
+      updateSave((prev) => {
+        const owned = prev.unlockedCalipers.includes(id);
+        if (!owned && prev.credits < opt.cost) return prev;
+        const paint = getPaintOption(prev.selectedPaint);
+        const rim = getRimOption(prev.selectedRim);
+        engineRef.current?.setCarStyle({
+          paintHex: paint.hex,
+          paintMetalness: paint.metalness,
+          paintRoughness: paint.roughness,
+          rimHex: rim.hex,
+          innerRimHex: rim.innerHex,
+          caliperHex: opt.hex,
+        });
+        return {
+          ...prev,
+          credits: owned ? prev.credits : prev.credits - opt.cost,
+          unlockedCalipers: owned ? prev.unlockedCalipers : [...prev.unlockedCalipers, id],
+          selectedCaliper: id,
+        };
+      });
+    },
+    [updateSave],
+  );
+
+  const handleWatchAdForCredits = useCallback(() => {
+    cgRequestRewardedAd({
+      onStart: () => engineRef.current?.setPausedForAd(true),
+      onReward: () => updateSave((prev) => ({ ...prev, credits: prev.credits + 300 })),
+      onFinish: () => engineRef.current?.setPausedForAd(false),
+    });
+  }, [updateSave]);
+
+  const handleClaimDoubleCredits = useCallback(() => {
+    cgRequestRewardedAd({
+      onStart: () => engineRef.current?.setPausedForAd(true),
+      onReward: () => {
+        setDoubleClaimed(true);
+        updateSave((prev) => ({ ...prev, credits: prev.credits + earnedCredits }));
+      },
+      onFinish: () => engineRef.current?.setPausedForAd(false),
+    });
+  }, [earnedCredits, updateSave]);
+
   const handleShiftUp = useCallback(() => {
     engineRef.current?.shiftUp();
   }, []);
@@ -211,13 +466,23 @@ export default function App() {
   const handleStart = useCallback(() => {
     setFinishResult(null);
     setLeaderboardOpen(false);
+    setGarageOpen(false);
     setSettingsOpen(false);
     engineRef.current?.startRace();
   }, []);
 
   const handleRestart = useCallback(() => {
     setFinishResult(null);
+    setGarageOpen(false);
     engineRef.current?.restartRace();
+  }, []);
+
+  const handleReturnToMenu = useCallback(() => {
+    setFinishResult(null);
+    setGarageOpen(false);
+    setSettingsOpen(false);
+    setLeaderboardOpen(false);
+    engineRef.current?.returnToTitle();
   }, []);
 
   const handleToggleAudio = useCallback(() => {
@@ -243,13 +508,13 @@ export default function App() {
     [],
   );
 
-
   const minimapPolyline = useMemo(() => {
     if (minimapPts.length === 0) return '';
     return minimapPts.map((p) => `${(p.x * 100).toFixed(1)},${(p.z * 100).toFixed(1)}`).join(' ');
   }, [minimapPts]);
 
-  // Segmented RPM LED bar (16 ticks)
+  const activeBestTime = save.bestTimes[save.direction] ?? null;
+  const activeBestDrift = save.bestDrifts[save.direction] ?? null;
   const rpmSegments = 16;
   const activeSegments = Math.round(hud.rpmRatio * rpmSegments);
 
@@ -287,24 +552,32 @@ export default function App() {
       {/* ================= TITLE SCREEN (Unobstructed 3D Live Pass) ================= */}
       {hud.phase === 'title' && (
         <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-5 sm:p-8">
-          {/* Subtle top-left title lockup & top-right minimal auth */}
+          {/* Top-left title lockup & top-right credits/garage/audio */}
           <div className="flex items-start justify-between gap-4">
             <div className="pointer-events-auto">
-              <p className="text-xs font-medium tracking-wide text-amber-400">
-                Mountain Pass · Wet Asphalt · Sunset
+              <p className="text-xs font-medium tracking-wide text-amber-400 capitalize">
+                Mountain Pass · {save.direction} · {save.weatherMode}
               </p>
               <h1 className="font-display text-5xl sm:text-7xl font-bold tracking-tight text-white drop-shadow-[0_4px_20px_rgba(0,0,0,0.65)] leading-none mt-1">
                 MOUNTAIN DRIFT
               </h1>
               <p className="mt-2.5 text-sm sm:text-base text-slate-200 max-w-md drop-shadow-[0_2px_10px_rgba(0,0,0,0.85)]">
-                One sport wagon, {hud.totalLengthMeters} meters of wet sunset mountain hairpins, and a global leaderboard for time and drift score.
+                {hud.totalLengthMeters} m of mountain hairpins, ghost replay, garage upgrades, and a global leaderboard.
               </p>
             </div>
 
             <div className="pointer-events-auto flex items-center gap-2 shrink-0">
+              <button
+                onClick={() => setGarageOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-[#0f161d]/85 px-3 py-2 text-xs font-mono-tabular font-bold text-amber-300 hover:border-amber-400 transition cursor-pointer whitespace-nowrap"
+                title="Open Garage"
+              >
+                <Coins className="w-3.5 h-3.5 text-amber-400" />
+                {save.credits.toLocaleString()} CR
+              </button>
               {lockedProfile ? (
                 <div
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-[#0f161d]/82 px-3 py-2 text-xs font-medium text-slate-200 whitespace-nowrap"
+                  className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-[#0f161d]/82 px-3 py-2 text-xs font-medium text-slate-200 whitespace-nowrap"
                   title="Locked driver name"
                 >
                   <Lock className="w-3 h-3 text-amber-400 shrink-0" />
@@ -324,7 +597,7 @@ export default function App() {
           {/* Bottom-left primary actions + driving setup selector */}
           <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
             <div className="pointer-events-auto space-y-3">
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2.5">
                 <button
                   onClick={handleStart}
                   className="inline-flex items-center gap-2.5 rounded-lg bg-amber-500 px-7 py-3.5 font-display text-lg font-bold tracking-wide text-slate-950 shadow-lg hover:bg-amber-400 active:scale-[0.98] transition cursor-pointer whitespace-nowrap"
@@ -333,17 +606,24 @@ export default function App() {
                   Start
                 </button>
                 <button
+                  onClick={() => setGarageOpen(true)}
+                  className="inline-flex items-center gap-2 rounded-lg border border-white/20 bg-[#0f161d]/85 px-4 py-3.5 text-sm font-semibold text-slate-100 hover:border-amber-400/60 hover:text-amber-300 transition cursor-pointer whitespace-nowrap"
+                >
+                  <Wrench className="w-4 h-4 text-amber-400" />
+                  Garage
+                </button>
+                <button
                   onClick={() => handleOpenLeaderboard('time')}
-                  className="inline-flex items-center gap-2 rounded-lg border border-white/20 bg-[#0f161d]/85 px-5 py-3.5 text-sm font-semibold text-slate-100 hover:border-amber-400/60 hover:text-amber-300 transition cursor-pointer whitespace-nowrap"
+                  className="inline-flex items-center gap-2 rounded-lg border border-white/20 bg-[#0f161d]/85 px-4 py-3.5 text-sm font-semibold text-slate-100 hover:border-amber-400/60 hover:text-amber-300 transition cursor-pointer whitespace-nowrap"
                 >
                   <Trophy className="w-4 h-4 text-amber-400" />
                   Leaderboard
                 </button>
               </div>
 
-              {/* Compact Transmission & Assist Setup Panel */}
-              <div className="rounded-lg border border-white/15 bg-[#0f161d]/86 px-3.5 py-2.5 flex flex-wrap items-center gap-x-5 gap-y-2 w-fit">
-                <div className="flex items-center gap-2">
+              {/* Compact Setup Panel: Gears, Assist, Time of Day, Route, Ghost */}
+              <div className="rounded-lg border border-white/15 bg-[#0f161d]/86 px-3.5 py-2.5 flex flex-wrap items-center gap-x-4 gap-y-2 w-fit max-w-full">
+                <div className="flex items-center gap-1.5">
                   <span className="text-[11px] font-medium text-slate-400">Gears</span>
                   <div className="inline-flex rounded-md border border-white/12 bg-slate-950/60 p-0.5">
                     {([
@@ -353,7 +633,7 @@ export default function App() {
                       <button
                         key={val}
                         onClick={() => handleSelectTransmission(val)}
-                        className={`px-2.5 py-1 text-xs font-semibold rounded transition cursor-pointer whitespace-nowrap ${
+                        className={`px-2 py-1 text-xs font-semibold rounded transition cursor-pointer whitespace-nowrap ${
                           transmissionMode === val
                             ? 'bg-amber-500 text-slate-950'
                             : 'text-slate-300 hover:text-white'
@@ -365,7 +645,7 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-1.5">
                   <span className="text-[11px] font-medium text-slate-400">Assist</span>
                   <div className="inline-flex rounded-md border border-white/12 bg-slate-950/60 p-0.5">
                     {([
@@ -376,7 +656,7 @@ export default function App() {
                       <button
                         key={val}
                         onClick={() => handleSelectAssist(val)}
-                        className={`px-2.5 py-1 text-xs font-semibold rounded transition cursor-pointer whitespace-nowrap ${
+                        className={`px-2 py-1 text-xs font-semibold rounded transition cursor-pointer whitespace-nowrap ${
                           assistMode === val
                             ? 'bg-amber-500 text-slate-950'
                             : 'text-slate-300 hover:text-white'
@@ -387,26 +667,77 @@ export default function App() {
                     ))}
                   </div>
                 </div>
+
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-medium text-slate-400">Sky</span>
+                  <div className="inline-flex rounded-md border border-white/12 bg-slate-950/60 p-0.5">
+                    {WEATHER_OPTIONS.map((w) => (
+                      <button
+                        key={w.id}
+                        onClick={() => handleSelectWeather(w.id)}
+                        className={`px-2 py-1 text-xs font-semibold rounded transition cursor-pointer whitespace-nowrap ${
+                          save.weatherMode === w.id
+                            ? 'bg-amber-500 text-slate-950'
+                            : 'text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        {w.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-medium text-slate-400">Route</span>
+                  <div className="inline-flex rounded-md border border-white/12 bg-slate-950/60 p-0.5">
+                    {DIRECTION_OPTIONS.map((d) => (
+                      <button
+                        key={d.id}
+                        onClick={() => handleSelectDirection(d.id)}
+                        className={`px-2 py-1 text-xs font-semibold rounded transition cursor-pointer whitespace-nowrap ${
+                          save.direction === d.id
+                            ? 'bg-amber-500 text-slate-950'
+                            : 'text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        {d.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <button
+                  onClick={handleToggleGhost}
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                    save.ghostEnabled
+                      ? 'border-sky-400/60 bg-sky-500/20 text-sky-300'
+                      : 'border-white/12 bg-slate-950/60 text-slate-400 hover:text-white'
+                  }`}
+                  title="Race against your personal best ghost car"
+                >
+                  <Ghost className="w-3.5 h-3.5" />
+                  Ghost {save.ghostEnabled ? 'On' : 'Off'}
+                </button>
               </div>
 
-              {(bestTimeMs !== null || bestDriftScore !== null) && (
+              {(activeBestTime !== null || activeBestDrift !== null) && (
                 <div className="flex items-center gap-3 text-xs text-slate-200 drop-shadow-[0_2px_6px_rgba(0,0,0,0.9)]">
-                  {bestTimeMs !== null && (
+                  {activeBestTime !== null && (
                     <span>
-                      Best Time <strong className="font-mono-tabular text-amber-300">{formatRaceTime(bestTimeMs)}</strong>
+                      Best Time <strong className="font-mono-tabular text-amber-300">{formatRaceTime(activeBestTime)}</strong>
                     </span>
                   )}
-                  {bestTimeMs !== null && bestDriftScore !== null && <span aria-hidden="true">·</span>}
-                  {bestDriftScore !== null && (
+                  {activeBestTime !== null && activeBestDrift !== null && <span aria-hidden="true">·</span>}
+                  {activeBestDrift !== null && (
                     <span>
-                      Best Drift <strong className="font-mono-tabular text-amber-300">{formatScore(bestDriftScore)}</strong>
+                      Best Drift <strong className="font-mono-tabular text-amber-300">{formatScore(activeBestDrift)}</strong>
                     </span>
                   )}
                 </div>
               )}
             </div>
 
-            <div className="text-xs text-slate-300/90 drop-shadow-[0_2px_8px_rgba(0,0,0,0.95)] whitespace-nowrap">
+            <div className="text-xs text-slate-300/90 drop-shadow-[0_2px_8px_rgba(0,0,0,0.95)] whitespace-nowrap hidden md:block">
               W A S D · Space Handbrake{transmissionMode === 'manual' ? ' · Q/E Gears' : ''} · C Camera · R Restart
             </div>
           </div>
@@ -442,13 +773,34 @@ export default function App() {
                 {formatScore(hud.driftScore)}
               </span>
             </div>
+
+            {hud.isInDriftZone && (
+              <div className="rounded-lg border border-emerald-400/55 bg-emerald-950/78 px-3 py-1 text-[11px] font-display font-bold tracking-wide text-emerald-300 w-fit">
+                DRIFT ZONE ×1.5
+              </div>
+            )}
           </div>
 
-          {/* Top-Center: Countdown / Turn Cue / Live Drift Counter */}
+          {/* Top-Center: Countdown / Split Flash / Turn Cue / Live Drift Counter */}
           <div className="absolute top-4 left-1/2 -translate-x-1/2 flex flex-col items-center gap-2">
             {hud.phase === 'countdown' && (
               <div className="mt-14 font-display text-7xl sm:text-8xl font-bold text-amber-400 drop-shadow-[0_6px_24px_rgba(0,0,0,0.85)]">
                 {hud.countdownValue > 0 ? hud.countdownValue : 'GO!'}
+              </div>
+            )}
+
+            {hud.phase === 'racing' && hud.splitFlashText && (
+              <div
+                className={`rounded-lg border px-3.5 py-1 font-mono-tabular text-xs font-bold shadow-lg ${
+                  hud.splitDeltaMs === null
+                    ? 'border-amber-400/60 bg-[#0f161d]/90 text-amber-300'
+                    : hud.splitDeltaMs <= 0
+                      ? 'border-emerald-400/65 bg-emerald-950/90 text-emerald-300'
+                      : 'border-rose-400/65 bg-rose-950/90 text-rose-300'
+                }`}
+                style={{ opacity: Math.min(1, hud.splitFlashTimer * 1.4) }}
+              >
+                {hud.splitFlashText}
               </div>
             )}
 
@@ -501,6 +853,18 @@ export default function App() {
           <div className="absolute top-4 right-4 flex flex-col items-end gap-2">
             <div className="pointer-events-auto flex items-center gap-1.5">
               <button
+                onClick={handleToggleGhost}
+                className={`rounded-lg border p-2 transition cursor-pointer ${
+                  save.ghostEnabled
+                    ? 'border-sky-400/60 bg-sky-500/20 text-sky-300'
+                    : 'border-white/12 bg-[#0f161d]/84 text-slate-400 hover:text-white'
+                }`}
+                title={save.ghostEnabled ? 'Hide ghost car' : 'Show ghost car'}
+                aria-label="Toggle ghost car"
+              >
+                <Ghost className="w-4 h-4" />
+              </button>
+              <button
                 onClick={() => setSettingsOpen((v) => !v)}
                 className={`rounded-lg border p-2 transition cursor-pointer ${
                   settingsOpen
@@ -544,6 +908,14 @@ export default function App() {
                 aria-label="Open leaderboard"
               >
                 <Trophy className="w-4 h-4" />
+              </button>
+              <button
+                onClick={handleReturnToMenu}
+                className="rounded-lg border border-white/12 bg-[#0f161d]/84 p-2 text-slate-200 hover:border-amber-400/50 hover:text-amber-300 transition cursor-pointer"
+                title="Main Menu"
+                aria-label="Back to menu"
+              >
+                <Home className="w-4 h-4" />
               </button>
             </div>
 
@@ -594,6 +966,24 @@ export default function App() {
                   </div>
                 </div>
 
+                <div className="space-y-1">
+                  <span className="text-[11px] font-medium text-slate-400 block">Sky</span>
+                  <div className="grid grid-cols-3 gap-1 rounded-md border border-white/12 bg-slate-950/60 p-0.5">
+                    {WEATHER_OPTIONS.map((w) => (
+                      <button
+                        key={w.id}
+                        onClick={() => handleSelectWeather(w.id)}
+                        className={`px-2 py-1 text-xs font-semibold rounded transition cursor-pointer ${
+                          save.weatherMode === w.id
+                            ? 'bg-amber-500 text-slate-950'
+                            : 'text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        {w.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
             )}
 
@@ -648,7 +1038,6 @@ export default function App() {
                 </span>
               </div>
             </div>
-            {/* Segmented RPM LED bar */}
             <div className="mt-2.5 flex items-center gap-[3px]">
               {Array.from({ length: rpmSegments }).map((_, i) => {
                 const lit = i < activeSegments;
@@ -699,9 +1088,43 @@ export default function App() {
             )}
           </div>
 
-          {/* Mobile Touch Controls */}
+          {/* Mobile Touch Controls + Restored Tilt Steering */}
           <div className="pointer-events-auto flex md:hidden items-end justify-between w-full px-4 pb-4 absolute bottom-0 left-0">
             <div className="flex flex-col items-start gap-2">
+              {tilt.supported && (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={() => void tilt.toggle()}
+                    className={`h-8 px-2.5 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 transition cursor-pointer ${
+                      tilt.enabled
+                        ? 'border-amber-400 bg-amber-500/25 text-amber-300'
+                        : 'border-white/20 bg-[#0f161d]/82 text-slate-300'
+                    }`}
+                  >
+                    <Smartphone className="w-3.5 h-3.5" />
+                    Tilt {tilt.enabled ? 'On' : 'Off'}
+                  </button>
+                  {tilt.enabled && (
+                    <button
+                      onClick={tilt.recenter}
+                      className="h-8 px-2 rounded-lg border border-white/20 bg-[#0f161d]/82 text-slate-300 active:text-amber-300"
+                      aria-label="Recenter tilt"
+                    >
+                      <Crosshair className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {tilt.enabled ? (
+                <div className="w-32 h-3 rounded-full border border-white/20 bg-[#0f161d]/82 relative overflow-hidden">
+                  <div className="absolute left-1/2 top-0 bottom-0 w-px bg-white/35" />
+                  <div
+                    className="absolute top-0.5 bottom-0.5 w-3 rounded-full bg-amber-400 -translate-x-1/2"
+                    style={{ left: `${50 - tilt.tiltValue * 42}%` }}
+                  />
+                </div>
+              ) : (
                 <div className="flex items-center gap-2">
                   <button
                     onPointerDown={() => setTouch('left', true)}
@@ -724,6 +1147,8 @@ export default function App() {
                     <ChevronRight className="w-7 h-7" />
                   </button>
                 </div>
+              )}
+              {tilt.error && <p className="text-[10px] text-rose-300 max-w-[140px]">{tilt.error}</p>}
             </div>
 
             <div className="flex flex-col items-end gap-2 mb-20">
@@ -780,17 +1205,38 @@ export default function App() {
       )}
 
       {/* ================= FINISH PANEL ================= */}
-      {hud.phase === 'finished' && finishResult && !leaderboardOpen && (
+      {hud.phase === 'finished' && finishResult && !leaderboardOpen && !garageOpen && (
         <FinishPanel
           result={finishResult}
-          bestTimeMs={bestTimeMs}
-          bestDriftScore={bestDriftScore}
+          bestTimeMs={activeBestTime}
+          bestDriftScore={activeBestDrift}
+          earnedCredits={earnedCredits}
+          challengeCredits={challengeCredits}
+          newlyCompleted={newlyCompleted}
+          doubleClaimed={doubleClaimed}
+          crazyGamesReady={crazyGamesReady}
+          onClaimDoubleCredits={handleClaimDoubleCredits}
+          onOpenGarage={() => setGarageOpen(true)}
           lockedProfile={lockedProfile}
           onProfileLocked={setLockedProfile}
           onRestart={handleRestart}
+          onMenu={handleReturnToMenu}
           onOpenLeaderboard={(tab, hid) => handleOpenLeaderboard(tab, hid ?? null)}
         />
       )}
+
+      {/* ================= GARAGE & CHALLENGES MODAL ================= */}
+      <GarageModal
+        open={garageOpen}
+        onClose={() => setGarageOpen(false)}
+        save={save}
+        onSelectOrBuyCar={handleSelectOrBuyCar}
+        onSelectOrBuyPaint={handleSelectOrBuyPaint}
+        onSelectOrBuyRim={handleSelectOrBuyRim}
+        onSelectOrBuyCaliper={handleSelectOrBuyCaliper}
+        crazyGamesReady={crazyGamesReady}
+        onWatchAdForCredits={handleWatchAdForCredits}
+      />
 
       {/* ================= LEADERBOARD MODAL ================= */}
       <LeaderboardModal

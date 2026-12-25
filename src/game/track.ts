@@ -272,14 +272,14 @@ export class MountainTrack {
     return target;
   }
 
-  public getUpcomingTurn(index: number): { dir: 'left' | 'right' | 'straight'; severity: number } {
+  public getUpcomingTurn(index: number, reverse = false): { dir: 'left' | 'right' | 'straight'; severity: number } {
     let sum = 0;
     let maxAbs = 0;
-    const start = Math.min(this.sampleCount, index + 6);
-    const end = Math.min(this.sampleCount, index + 38);
+    const start = reverse ? Math.max(0, index - 38) : Math.min(this.sampleCount, index + 6);
+    const end = reverse ? Math.max(0, index - 6) : Math.min(this.sampleCount, index + 38);
     let count = 0;
     for (let i = start; i <= end; i++) {
-      const c = this.samples[i].curvature;
+      const c = reverse ? -this.samples[i].curvature : this.samples[i].curvature;
       sum += c;
       const ac = Math.abs(c);
       if (ac > maxAbs) maxAbs = ac;

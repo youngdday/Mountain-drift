@@ -7,6 +7,8 @@ import {
   ROAD_HALF_WIDTH,
 } from './track';
 import type { ProceduralTextures } from './textures';
+import { CHECKPOINT_FRACTIONS, DRIFT_ZONES } from './catalog';
+import type { WeatherMode } from './types';
 
 function seededRand(seed: number) {
   let s = seed >>> 0;
@@ -56,6 +58,7 @@ export interface RoadReflectionState {
 export interface EnvironmentBuild {
   group: THREE.Group;
   updateRain: (anchorPos: THREE.Vector3, dt: number, reflection?: RoadReflectionState) => void;
+  setWeather: (mode: WeatherMode) => void;
   dispose: () => void;
 }
 
@@ -783,6 +786,87 @@ export function buildNordicEnvironment(
   buildGantry(14, textures.startBannerMap);
   buildGantry(n - 10, textures.finishBannerMap);
 
+  // 7b. Glowing Checkpoint Gates (33% & 66%) for split-time racing feedback
+  const cpBeamMat = keep(
+    new THREE.MeshStandardMaterial({
+      color: 0xf59e0b,
+      emissive: 0xf59e0b,
+      emissiveIntensity: 1.8,
+      roughness: 0.35,
+    }),
+  );
+  const cpPillarMat = keep(
+    new THREE.MeshStandardMaterial({
+      color: 0x1e293b,
+      roughness: 0.55,
+      metalness: 0.45,
+    }),
+  );
+  const cpLineMat = keep(
+    new THREE.MeshBasicMaterial({
+      color: 0xfbbf24,
+      transparent: true,
+      opacity: 0.65,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    }),
+  );
+  for (const frac of CHECKPOINT_FRACTIONS) {
+    const idx = Math.round(frac * n);
+    const s = track.samples[Math.min(n, Math.max(0, idx))];
+    const cpGroup = new THREE.Group();
+    cpGroup.position.copy(s.position);
+    cpGroup.rotation.y = Math.atan2(-s.tangent.x, -s.tangent.z);
+    const span = ROAD_HALF_WIDTH + 2.0;
+
+    const pGeo = keep(new THREE.BoxGeometry(0.38, 6.2, 0.38));
+    const lp = new THREE.Mesh(pGeo, cpPillarMat);
+    lp.position.set(-span, 3.1, 0);
+    cpGroup.add(lp);
+    const rp = new THREE.Mesh(pGeo, cpPillarMat);
+    rp.position.set(span, 3.1, 0);
+    cpGroup.add(rp);
+
+    const bar = new THREE.Mesh(keep(new THREE.BoxGeometry(span * 2 + 0.4, 0.28, 0.4)), cpBeamMat);
+    bar.position.set(0, 6.2, 0);
+    cpGroup.add(bar);
+
+    const line = new THREE.Mesh(keep(new THREE.PlaneGeometry(ROAD_HALF_WIDTH * 1.9, 0.42)), cpLineMat);
+    line.rotation.x = -Math.PI / 2;
+    line.position.set(0, 0.08, 0);
+    cpGroup.add(line);
+
+    group.add(cpGroup);
+  }
+
+  // 7c. Hairpin Drift Zone glowing pylons (×1.5 bonus visual cues!)
+  const dzMat = keep(
+    new THREE.MeshStandardMaterial({
+      color: 0x10b981,
+      emissive: 0x10b981,
+      emissiveIntensity: 2.0,
+      roughness: 0.3,
+    }),
+  );
+  const dzPostGeo = keep(new THREE.CylinderGeometry(0.09, 0.12, 1.35, 8));
+  for (const zone of DRIFT_ZONES) {
+    const startIdx = Math.round(zone.startT * n);
+    const endIdx = Math.round(zone.endT * n);
+    for (let idx = startIdx; idx <= endIdx; idx += 14) {
+      const s = track.samples[Math.min(n, Math.max(0, idx))];
+      for (const side of [-1, 1]) {
+        const post = new THREE.Mesh(dzPostGeo, dzMat);
+        post.position.set(
+          s.position.x + s.right.x * side * (ROAD_HALF_WIDTH + 1.1),
+          s.position.y + 0.65,
+          s.position.z + s.right.z * side * (ROAD_HALF_WIDTH + 1.1),
+        );
+        group.add(post);
+      }
+    }
+  }
+
   // 8. Detailed Traditional Scandinavian Red Timber Cabins overlooking Hairpin 1 & valley
   const buildCabin = (sampleIdx: number, side: number, dist: number) => {
     const s = track.samples[sampleIdx];
@@ -1317,9 +1401,35 @@ export function buildNordicEnvironment(
     }
   };
 
+  const setWeather = (mode: WeatherMode) => {
+    if (mode === 'day') {
+      skyMat.uniforms.topColor.value.setHex(0x2d6cc4);
+      skyMat.uniforms.midColor.value.setHex(0x6da4e0);
+      skyMat.uniforms.horizonColor.value.setHex(0xd6e8f8);
+      skyMat.uniforms.sunGlowColor.value.setHex(0xfff6dc);
+      skyMat.uniforms.sunDir.value.set(-0.35, 0.58, -0.72).normalize();
+      roadUniforms.uSunDir.value.copy(skyMat.uniforms.sunDir.value);
+    } else if (mode === 'night') {
+      skyMat.uniforms.topColor.value.setHex(0x040712);
+      skyMat.uniforms.midColor.value.setHex(0x0b152c);
+      skyMat.uniforms.horizonColor.value.setHex(0x162442);
+      skyMat.uniforms.sunGlowColor.value.setHex(0x9cb8ff);
+      skyMat.uniforms.sunDir.value.set(0.45, 0.42, -0.78).normalize();
+      roadUniforms.uSunDir.value.copy(skyMat.uniforms.sunDir.value);
+    } else {
+      skyMat.uniforms.topColor.value.setHex(0x232d54);
+      skyMat.uniforms.midColor.value.setHex(0x8a5462);
+      skyMat.uniforms.horizonColor.value.setHex(0xf08c4a);
+      skyMat.uniforms.sunGlowColor.value.setHex(0xffd27a);
+      skyMat.uniforms.sunDir.value.set(-0.62, 0.12, -0.78).normalize();
+      roadUniforms.uSunDir.value.copy(skyMat.uniforms.sunDir.value);
+    }
+  };
+
   return {
     group,
     updateRain,
+    setWeather,
     dispose: () => {
       disposables.forEach((d) => d.dispose());
     },

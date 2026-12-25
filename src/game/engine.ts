@@ -5,7 +5,9 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { RallyAudio } from './audio';
-import { createRallyCar, type RallyCarRig } from './car';
+import { createGhostCar, createRallyCar, type GhostCarRig, type RallyCarRig } from './car';
+import { CHECKPOINT_FRACTIONS, DRIFT_ZONES } from './catalog';
+import { cgGameplayStart, cgGameplayStop, cgHappyTime } from './crazygames';
 import {
   buildNordicEnvironment,
   createSunsetEnvironmentTexture,
@@ -22,12 +24,17 @@ import {
 import type {
   AssistMode,
   CameraMode,
+  CarStyleConfig,
+  CarTuningConfig,
   GamePhase,
+  GhostFrame,
   HudSnapshot,
   MinimapPoint,
   RunResult,
   TouchInputState,
+  TrackDirection,
   TransmissionMode,
+  WeatherMode,
 } from './types';
 
 // Reusable scratch objects (zero GC allocations inside render loop)
@@ -115,9 +122,12 @@ export class TrollveiEngine {
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
   private readonly keyLight: THREE.DirectionalLight;
+  private readonly hemiLight: THREE.HemisphereLight;
+  private readonly rimLight: THREE.DirectionalLight;
   private readonly textures: ProceduralTextures;
   public readonly track: MountainTrack;
   private readonly car: RallyCarRig;
+  private readonly ghostCar: GhostCarRig;
   private readonly env: EnvironmentBuild;
   public readonly audio: RallyAudio;
   private readonly reflectionState: RoadReflectionState = {
@@ -155,6 +165,16 @@ export class TrollveiEngine {
   private cameraMode: CameraMode = 'chase';
   private transmissionMode: TransmissionMode = 'auto';
   private assistMode: AssistMode = 'full';
+  private weatherMode: WeatherMode = 'sunset';
+  private direction: TrackDirection = 'downhill';
+  private carTuning: CarTuningConfig = {
+    powerMult: 1.0,
+    gripMult: 1.0,
+    turnMult: 1.0,
+    maxSpeedMs: 80,
+    driftMult: 1.0,
+  };
+  private pausedForAd = false;
   private manualGear = 1;
   private carX = 0;
   private carY = 0;
@@ -202,6 +222,23 @@ export class TrollveiEngine {
   private guardrailSoundCooldown = 0;
   private camShake = 0;
   private backfireTimer = 0;
+
+  // Checkpoints, Drift Zones & Ghost replay state
+  private currentSplitsMs: number[] = [];
+  private bestSplitsMs: number[] = [];
+  private nextCheckpointIdx = 0;
+  private splitFlashText: string | null = null;
+  private splitDeltaMs: number | null = null;
+  private splitFlashTimer = 0;
+  private isInDriftZone = false;
+  private driftZoneName: string | null = null;
+  private zoneBonusCount = 0;
+  private lastZoneId: string | null = null;
+  private ghostEnabled = true;
+  private ghostPlayback: GhostFrame[] | null = null;
+  private ghostRecording: GhostFrame[] = [];
+  private ghostRecordTimer = 0;
+  private lastGhostRecording: GhostFrame[] = [];
 
   // Smooth camera tracking
   private camPos = new THREE.Vector3();
@@ -320,6 +357,7 @@ export class TrollveiEngine {
     // Golden-hour sunset outdoor lighting rig (low warm sun + violet-blue dusk sky fill)
     const hemiLight = new THREE.HemisphereLight(0x8ba0d0, 0x523426, 0.9);
     this.scene.add(hemiLight);
+    this.hemiLight = hemiLight;
 
     const keyLight = new THREE.DirectionalLight(0xffa652, 2.55);
     keyLight.position.set(-68, 22, -74);
@@ -340,6 +378,7 @@ export class TrollveiEngine {
     const rimLight = new THREE.DirectionalLight(0xe88966, 0.72);
     rimLight.position.set(60, 22, 55);
     this.scene.add(rimLight);
+    this.rimLight = rimLight;
 
     // Build textures, track, environment, car
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
@@ -350,6 +389,9 @@ export class TrollveiEngine {
 
     this.car = createRallyCar(this.textures);
     this.scene.add(this.car.root);
+
+    this.ghostCar = createGhostCar(this.car);
+    this.scene.add(this.ghostCar.root);
 
     // AWD 4-wheel treaded rubber skid marks pool (separate rear/front opacity for quattro bias)
     this.skidGeo = new THREE.PlaneGeometry(0.32, 1.0);
@@ -476,6 +518,109 @@ export class TrollveiEngine {
     this.emitHud();
   }
 
+  public setWeatherMode(mode: WeatherMode): void {
+    this.weatherMode = mode;
+    this.env.setWeather(mode);
+    this.car.setNightHeadlights(mode);
+    const fog = this.scene.fog as THREE.FogExp2 | null;
+    if (mode === 'day') {
+      (this.scene.background as THREE.Color).setHex(0xb8d4f0);
+      if (fog) {
+        fog.color.setHex(0xb8d4f0);
+        fog.density = 0.0018;
+      }
+      this.hemiLight.color.setHex(0xbcd9ff);
+      this.hemiLight.groundColor.setHex(0x4b5242);
+      this.hemiLight.intensity = 1.25;
+      this.keyLight.color.setHex(0xfff4e0);
+      this.keyLight.intensity = 2.75;
+      this.rimLight.color.setHex(0xcbe0ff);
+      this.rimLight.intensity = 0.55;
+      this.renderer.toneMappingExposure = 1.06;
+    } else if (mode === 'night') {
+      (this.scene.background as THREE.Color).setHex(0x0a1326);
+      if (fog) {
+        fog.color.setHex(0x0a1326);
+        fog.density = 0.0038;
+      }
+      this.hemiLight.color.setHex(0x3a548a);
+      this.hemiLight.groundColor.setHex(0x141822);
+      this.hemiLight.intensity = 0.62;
+      this.keyLight.color.setHex(0x9bbcff);
+      this.keyLight.intensity = 1.15;
+      this.rimLight.color.setHex(0x526fa8);
+      this.rimLight.intensity = 0.48;
+      this.renderer.toneMappingExposure = 1.18;
+    } else {
+      (this.scene.background as THREE.Color).setHex(0xb87358);
+      if (fog) {
+        fog.color.setHex(0xb87358);
+        fog.density = 0.0029;
+      }
+      this.hemiLight.color.setHex(0x8ba0d0);
+      this.hemiLight.groundColor.setHex(0x523426);
+      this.hemiLight.intensity = 0.9;
+      this.keyLight.color.setHex(0xffa652);
+      this.keyLight.intensity = 2.55;
+      this.rimLight.color.setHex(0xe88966);
+      this.rimLight.intensity = 0.72;
+      this.renderer.toneMappingExposure = 1.12;
+    }
+    this.emitHud();
+  }
+
+  public setDirection(dir: TrackDirection): void {
+    if (this.direction === dir) return;
+    this.direction = dir;
+    if (this.phase === 'title') {
+      this.resetCarToStart();
+    }
+    this.emitHud();
+  }
+
+  public setCarStyle(style: CarStyleConfig): void {
+    this.car.applyStyle(style);
+  }
+
+  public setCarTuning(tuning: CarTuningConfig): void {
+    this.carTuning = { ...tuning };
+  }
+
+  public setGhostEnabled(enabled: boolean): void {
+    this.ghostEnabled = enabled;
+    if (!enabled) this.ghostCar.root.visible = false;
+    this.emitHud();
+  }
+
+  public setGhostData(frames: GhostFrame[] | null): void {
+    this.ghostPlayback = frames && frames.length >= 4 ? frames : null;
+    if (!this.ghostPlayback) this.ghostCar.root.visible = false;
+  }
+
+  public setBestSplits(splits: number[] | null): void {
+    this.bestSplitsMs = splits ? [...splits] : [];
+  }
+
+  public getLastGhostRecording(): GhostFrame[] {
+    return this.lastGhostRecording;
+  }
+
+  public setPausedForAd(paused: boolean): void {
+    this.pausedForAd = paused;
+    if (paused) {
+      this.audio.update({
+        rpmRatio: 0.1,
+        throttle: 0,
+        gear: 1,
+        driftIntensity: 0,
+        offTrackIntensity: 0,
+        speedRatio: 0,
+        active: false,
+        dt: 0.016,
+      });
+    }
+  }
+
   public shiftUp(): void {
     if (this.transmissionMode !== 'manual') return;
     if (this.manualGear < 5) {
@@ -508,6 +653,7 @@ export class TrollveiEngine {
     this.phase = 'countdown';
     this.countdownTimer = 2.6;
     this.lastCountdownBeep = 4;
+    cgGameplayStart();
     this.emitHud();
   }
 
@@ -516,17 +662,22 @@ export class TrollveiEngine {
   }
 
   public returnToTitle(): void {
+    cgGameplayStop();
     this.resetCarToStart();
     this.phase = 'title';
     this.emitHud();
   }
 
   private resetCarToStart(): void {
-    const startSample = this.track.samples[10];
+    const isUphill = this.direction === 'uphill';
+    const startIdx = isUphill ? this.track.sampleCount - 14 : 10;
+    const startSample = this.track.samples[startIdx];
     this.carX = startSample.position.x;
     this.carY = startSample.position.y;
     this.carZ = startSample.position.z;
-    this.yaw = Math.atan2(-startSample.tangent.x, -startSample.tangent.z);
+    this.yaw = isUphill
+      ? Math.atan2(startSample.tangent.x, startSample.tangent.z)
+      : Math.atan2(-startSample.tangent.x, -startSample.tangent.z);
     this.vx = 0;
     this.vz = 0;
     this.yawRate = 0;
@@ -535,7 +686,7 @@ export class TrollveiEngine {
     this.bodyRoll = 0;
     this.bodyPitch = 0;
     this.manualGear = 1;
-    this.trackHintIdx = 10;
+    this.trackHintIdx = startIdx;
 
     this.elapsedMs = 0;
     this.driftScore = 0;
@@ -547,6 +698,18 @@ export class TrollveiEngine {
     this.lastDriftSign = 0;
     this.isDrifting = false;
     this.isDitchHooking = false;
+    this.isInDriftZone = false;
+    this.driftZoneName = null;
+    this.zoneBonusCount = 0;
+    this.lastZoneId = null;
+    this.currentSplitsMs = [];
+    this.nextCheckpointIdx = 0;
+    this.splitFlashText = null;
+    this.splitDeltaMs = null;
+    this.splitFlashTimer = 0;
+    this.ghostRecording = [];
+    this.ghostRecordTimer = 0;
+    this.ghostCar.root.visible = false;
     this.cleanRun = true;
     this.topSpeedKmh = 0;
     this.guardrailFlash = 0;
@@ -712,6 +875,7 @@ export class TrollveiEngine {
   }
 
   private update(dt: number): void {
+    if (this.pausedForAd) return;
     const inp = this.getInputs();
 
     if (this.phase === 'countdown') {
@@ -744,6 +908,22 @@ export class TrollveiEngine {
       if (this.phase === 'racing') {
         this.stepPhysics(subDt, inp);
       }
+      // Record ghost pose sample every 0.12s
+      this.ghostRecordTimer += dt;
+      if (this.ghostRecordTimer >= 0.12 && this.ghostRecording.length < 1800) {
+        this.ghostRecordTimer = 0;
+        this.ghostRecording.push({
+          t: this.elapsedMs,
+          x: this.carX,
+          y: this.visualY,
+          z: this.carZ,
+          yaw: this.yaw,
+          roll: this.bodyRoll,
+          pitch: this.bodyPitch,
+          steer: this.steerAngle,
+        });
+      }
+      this.updateGhostPlayback();
     } else if (this.phase === 'finished') {
       // Smoothly coast car to a halt after crossing the finish gantry
       this.vx *= Math.exp(-2.8 * dt);
@@ -781,6 +961,9 @@ export class TrollveiEngine {
     if (this.guardrailFlash > 0) this.guardrailFlash = Math.max(0, this.guardrailFlash - dt * 3.2);
     if (this.guardrailSoundCooldown > 0) this.guardrailSoundCooldown = Math.max(0, this.guardrailSoundCooldown - dt);
     if (this.camShake > 0) this.camShake = Math.max(0, this.camShake - dt * 3.5);
+    if (this.splitFlashTimer > 0) {
+      this.splitFlashTimer = Math.max(0, this.splitFlashTimer - dt * 0.42);
+    }
     if (this.backfireTimer > 0) {
       this.backfireTimer -= dt;
       const show = this.backfireTimer > 0;
@@ -869,6 +1052,7 @@ export class TrollveiEngine {
       else if (inp.throttle > 0 && absSlip > 0.12) turnAuthority = 2.85;
     }
     if (this.isDitchHooking) turnAuthority *= 1.1;
+    turnAuthority *= this.carTuning.turnMult;
 
     const targetYawRate = inp.steer * turnAuthority * speedFactor * reverseSign / (1 + Math.max(0, preSpeedKmh - 80) / 220);
 
@@ -906,11 +1090,11 @@ export class TrollveiEngine {
     let lateralSpeed = this.vx * _right.x + this.vz * _right.z;
 
     // 3. Strong Twin-Turbo V8 powerband with optional Manual Gear Torque & Rev Limiter!
-    const maxSpeedMs = 80.0; // ~288 km/h
+    const maxSpeedMs = this.carTuning.maxSpeedMs;
     const activeGear =
       this.transmissionMode === 'manual' ? this.manualGear : this.computeAutoGear(preSpeedKmh);
     const gearMaxMs = GEAR_THRESHOLDS_KMH[activeGear] / 3.6;
-    const torqueMult = this.transmissionMode === 'manual' ? GEAR_TORQUE_MULT[activeGear] : 1.0;
+    const torqueMult = (this.transmissionMode === 'manual' ? GEAR_TORQUE_MULT[activeGear] : 1.0) * this.carTuning.powerMult;
 
     if (inp.throttle > 0) {
       const speedNorm = THREE.MathUtils.clamp(forwardSpeed / maxSpeedMs, 0, 1);
@@ -951,8 +1135,8 @@ export class TrollveiEngine {
       forwardSpeed = 0;
     }
 
-    // 4. Wet-tarmac lateral grip tuned by assist mode (less grip & more whip with 50% / 0%!)
-    const gripScale = this.assistMode === 'off' ? 0.7 : this.assistMode === 'half' ? 0.85 : 1.0;
+    // 4. Wet-tarmac lateral grip tuned by assist mode + selected car tuning
+    const gripScale = (this.assistMode === 'off' ? 0.7 : this.assistMode === 'half' ? 0.85 : 1.0) * this.carTuning.gripMult;
     let lateralGrip = (onAsphalt ? 4.2 : this.isDitchHooking ? 4.6 : 2.4) * gripScale;
     if (inp.handbrake > 0) {
       lateralGrip = this.assistMode === 'off' ? 0.2 : 0.36;
@@ -1107,8 +1291,13 @@ export class TrollveiEngine {
       if (curSign !== 0) this.lastDriftSign = curSign;
 
       const ditchBonus = this.isDitchHooking ? 1.25 : 1.0;
-      const pts = slipDeg * (newSpeedKmh * 0.045) * ditchBonus * dt * 1.1;
+      const zoneBonus = this.isInDriftZone ? 1.5 : 1.0;
+      const pts = slipDeg * (newSpeedKmh * 0.045) * ditchBonus * zoneBonus * this.carTuning.driftMult * dt * 1.1;
       this.liveDriftPoints += pts;
+      if (this.isInDriftZone && this.driftZoneName && this.lastZoneId !== this.driftZoneName && this.liveDriftPoints > 35) {
+        this.lastZoneId = this.driftZoneName;
+        this.zoneBonusCount++;
+      }
 
       // Drop AWD 4-wheel skid marks & rich billowing smoke plumes
       this.emitSkidMarks(true, true);
@@ -1170,8 +1359,43 @@ export class TrollveiEngine {
       dt,
     });
 
+    // Active Hairpin Drift Zone check
+    const rawT = this.queryRes.t;
+    const activeZone = DRIFT_ZONES.find((z) => rawT >= z.startT && rawT <= z.endT) ?? null;
+    this.isInDriftZone = Boolean(activeZone);
+    this.driftZoneName = activeZone ? activeZone.name : null;
+
+    // Normalized race progress (0..1) depending on downhill vs uphill
+    const raceProgress = this.direction === 'uphill' ? 1 - rawT : rawT;
+
+    // Split checkpoint crossing check
+    if (this.nextCheckpointIdx < CHECKPOINT_FRACTIONS.length) {
+      const targetFrac = CHECKPOINT_FRACTIONS[this.nextCheckpointIdx];
+      if (raceProgress >= targetFrac) {
+        const splitTime = Math.round(this.elapsedMs);
+        this.currentSplitsMs.push(splitTime);
+        const pbSplit = this.bestSplitsMs[this.nextCheckpointIdx];
+        if (typeof pbSplit === 'number' && pbSplit > 0) {
+          this.splitDeltaMs = splitTime - pbSplit;
+          const sign = this.splitDeltaMs <= 0 ? '-' : '+';
+          this.splitFlashText = `CP${this.nextCheckpointIdx + 1}  ${sign}${(Math.abs(this.splitDeltaMs) / 1000).toFixed(2)}s`;
+        } else {
+          this.splitDeltaMs = null;
+          this.splitFlashText = `CHECKPOINT ${this.nextCheckpointIdx + 1}`;
+        }
+        this.splitFlashTimer = 1.0;
+        this.audio.playCountdownBeep(false);
+        this.nextCheckpointIdx++;
+      }
+    }
+
     // Check Finish Line!
-    if (this.queryRes.s >= this.track.totalLength - 24) {
+    const crossedFinish =
+      this.direction === 'uphill'
+        ? this.queryRes.s <= 24
+        : this.queryRes.s >= this.track.totalLength - 24;
+
+    if (crossedFinish) {
       // Bank any remaining live drift points!
       if (this.liveDriftPoints > 0) {
         this.driftScore += Math.round(this.liveDriftPoints * this.combo);
@@ -1182,6 +1406,21 @@ export class TrollveiEngine {
       }
       this.phase = 'finished';
       this.audio.playCountdownBeep(true);
+      cgGameplayStop();
+
+      // Append final ghost pose
+      this.ghostRecording.push({
+        t: this.elapsedMs,
+        x: this.carX,
+        y: this.visualY,
+        z: this.carZ,
+        yaw: this.yaw,
+        roll: this.bodyRoll,
+        pitch: this.bodyPitch,
+        steer: this.steerAngle,
+      });
+      this.lastGhostRecording = this.ghostRecording;
+      this.ghostCar.root.visible = false;
 
       const totalTimeSec = this.elapsedMs / 1000;
       const grade: RunResult['grade'] =
@@ -1193,6 +1432,10 @@ export class TrollveiEngine {
               ? 'B'
               : 'C';
 
+      if (grade === 'S' || grade === 'A') {
+        cgHappyTime();
+      }
+
       this.callbacks.onFinish({
         timeMs: Math.max(15000, Math.round(this.elapsedMs)),
         driftScore: Math.round(this.driftScore),
@@ -1200,9 +1443,52 @@ export class TrollveiEngine {
         cleanRun: this.cleanRun,
         topSpeedKmh: Math.round(this.topSpeedKmh),
         grade,
+        direction: this.direction,
+        weatherMode: this.weatherMode,
+        splitsMs: [...this.currentSplitsMs],
+        zoneBonusCount: this.zoneBonusCount,
       });
       this.emitHud();
     }
+  }
+
+  private updateGhostPlayback(): void {
+    const frames = this.ghostPlayback;
+    if (!this.ghostEnabled || !frames || frames.length < 2 || this.phase !== 'racing') {
+      this.ghostCar.root.visible = false;
+      return;
+    }
+    const t = this.elapsedMs;
+    if (t >= frames[frames.length - 1].t) {
+      this.ghostCar.root.visible = false;
+      return;
+    }
+    let idx = 0;
+    while (idx < frames.length - 2 && frames[idx + 1].t < t) {
+      idx++;
+    }
+    const a = frames[idx];
+    const b = frames[idx + 1];
+    const span = Math.max(1, b.t - a.t);
+    const alpha = THREE.MathUtils.clamp((t - a.t) / span, 0, 1);
+
+    const gx = THREE.MathUtils.lerp(a.x, b.x, alpha);
+    const gy = THREE.MathUtils.lerp(a.y, b.y, alpha);
+    const gz = THREE.MathUtils.lerp(a.z, b.z, alpha);
+
+    let dYaw = b.yaw - a.yaw;
+    while (dYaw > Math.PI) dYaw -= Math.PI * 2;
+    while (dYaw < -Math.PI) dYaw += Math.PI * 2;
+    const gYaw = a.yaw + dYaw * alpha;
+
+    this.ghostCar.root.visible = true;
+    this.ghostCar.root.position.set(gx, gy, gz);
+    this.ghostCar.root.rotation.set(0, gYaw, 0);
+    this.ghostCar.body.rotation.set(
+      THREE.MathUtils.lerp(a.pitch, b.pitch, alpha),
+      0,
+      THREE.MathUtils.lerp(a.roll, b.roll, alpha),
+    );
   }
 
   private computeGearAndRpm(
@@ -1523,14 +1809,21 @@ export class TrollveiEngine {
       this.isDrifting ? this.liveDriftAngleDeg : 0,
     );
     const mini = this.track.worldToMinimap(this.carX, this.carZ);
-    const turn = this.track.getUpcomingTurn(this.queryRes.index);
+    const isUphill = this.direction === 'uphill';
+    const turn = this.track.getUpcomingTurn(this.queryRes.index, isUphill);
 
-    // Wrong-way check
+    // Wrong-way check (flipped for uphill touge)
     _fwd.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
+    const tangentDot = _fwd.x * this.queryRes.tangent.x + _fwd.z * this.queryRes.tangent.z;
     const wrongWay =
       this.phase === 'racing' &&
       speedKmh > 12 &&
-      _fwd.x * this.queryRes.tangent.x + _fwd.z * this.queryRes.tangent.z < -0.55;
+      (isUphill ? tangentDot > 0.55 : tangentDot < -0.55);
+
+    const progress = THREE.MathUtils.clamp(isUphill ? 1 - this.queryRes.t : this.queryRes.t, 0, 1);
+    const distanceMeters = Math.round(
+      isUphill ? this.track.totalLength - this.queryRes.s : this.queryRes.s,
+    );
 
     this.callbacks.onHudUpdate({
       phase: this.phase,
@@ -1545,9 +1838,11 @@ export class TrollveiEngine {
       maxCombo: this.maxCombo,
       isDrifting: this.isDrifting,
       isDitchHooking: this.isDitchHooking,
+      isInDriftZone: this.isInDriftZone,
+      driftZoneName: this.driftZoneName,
       cleanRun: this.cleanRun,
-      progress: THREE.MathUtils.clamp(this.queryRes.t, 0, 1),
-      distanceMeters: Math.round(this.queryRes.s),
+      progress,
+      distanceMeters: Math.max(0, distanceMeters),
       totalLengthMeters: Math.round(this.track.totalLength),
       countdownValue: Math.max(0, Math.ceil(this.countdownTimer)),
       offTrack: Math.abs(this.queryRes.signedLateral) > ROAD_HALF_WIDTH,
@@ -1558,11 +1853,18 @@ export class TrollveiEngine {
       carHeadingRad: this.yaw,
       nextTurnDir: turn.dir,
       nextTurnSeverity: turn.severity,
+      splitFlashText: this.splitFlashTimer > 0.02 ? this.splitFlashText : null,
+      splitDeltaMs: this.splitDeltaMs,
+      splitFlashTimer: this.splitFlashTimer,
+      ghostActive: this.ghostEnabled && Boolean(this.ghostPlayback && this.ghostPlayback.length >= 4),
+      weatherMode: this.weatherMode,
+      direction: this.direction,
     });
   }
 
   public dispose(): void {
     this.disposed = true;
+    cgGameplayStop();
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);
     window.removeEventListener('resize', this.handleResize);
@@ -1572,6 +1874,7 @@ export class TrollveiEngine {
 
     this.audio.dispose();
     this.car.dispose();
+    this.ghostCar.dispose();
     this.env.dispose();
     this.textures.dispose();
     this.sunsetEnvTex.dispose();
