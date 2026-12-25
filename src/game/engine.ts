@@ -840,7 +840,7 @@ export class TrollveiEngine {
     // Visual front wheel steering angle (counter-steers visibly with slide feel)
     const maxSteer = 0.72;
     const targetSteer = inp.steer * maxSteer;
-    this.steerAngle = THREE.MathUtils.damp(this.steerAngle, targetSteer, 13, dt);
+    this.steerAngle = THREE.MathUtils.damp(this.steerAngle, targetSteer, 10, dt);
 
     // 1. Update heading (yaw) FIRST while world momentum (vx, vz) glides on its true inertia path!
     const preSlipFull = preSpeedMs > 1.5 ? Math.atan2(preLateral, preForward) : 0;
@@ -870,7 +870,7 @@ export class TrollveiEngine {
     }
     if (this.isDitchHooking) turnAuthority *= 1.1;
 
-    const targetYawRate = inp.steer * turnAuthority * speedFactor * reverseSign;
+    const targetYawRate = inp.steer * turnAuthority * speedFactor * reverseSign / (1 + Math.max(0, preSpeedKmh - 80) / 220);
 
     // Assist mode stabilization: Full = 70° guard | 50% = 117° loose guard | Off = ZERO guard (full 360° spins!)
     let stabilize = 0;
@@ -895,7 +895,7 @@ export class TrollveiEngine {
 
     const yawDamp =
       this.assistMode === 'off' ? 11.0 : this.assistMode === 'half' ? 9.4 : inp.handbrake > 0 ? 8.5 : 8.2;
-    this.yawRate = THREE.MathUtils.damp(this.yawRate, targetYawRate + stabilize, yawDamp, dt);
+    this.yawRate = THREE.MathUtils.damp(this.yawRate, targetYawRate + stabilize, yawDamp * 0.85, dt);
     this.yaw += this.yawRate * dt;
 
     // 2. Compute NEW car basis vectors and project EXISTING world momentum onto them
@@ -920,14 +920,14 @@ export class TrollveiEngine {
       const hitLimiter = this.transmissionMode === 'manual' && forwardSpeed >= gearMaxMs;
       if (!hitLimiter) {
         const accel =
-          (onAsphalt ? 14.5 : this.isDitchHooking ? 13.4 : 9.8) * powerCurve * driftThrustScale * torqueMult;
+          (onAsphalt ? 15.5 : this.isDitchHooking ? 14.4 : 10.4) * powerCurve * driftThrustScale * torqueMult;
         forwardSpeed += accel * inp.throttle * dt;
       }
     }
 
     if (inp.brake > 0) {
       if (forwardSpeed > 1.8) {
-        forwardSpeed -= 32.0 * inp.brake * dt;
+        forwardSpeed -= 21.0 * inp.brake * dt;
       } else {
         forwardSpeed = Math.max(-18, forwardSpeed - 12.5 * inp.brake * dt);
       }
@@ -953,22 +953,22 @@ export class TrollveiEngine {
 
     // 4. Wet-tarmac lateral grip tuned by assist mode (less grip & more whip with 50% / 0%!)
     const gripScale = this.assistMode === 'off' ? 0.7 : this.assistMode === 'half' ? 0.85 : 1.0;
-    let lateralGrip = (onAsphalt ? 2.6 : this.isDitchHooking ? 3.2 : 1.85) * gripScale;
+    let lateralGrip = (onAsphalt ? 4.2 : this.isDitchHooking ? 4.6 : 2.4) * gripScale;
     if (inp.handbrake > 0) {
       lateralGrip = this.assistMode === 'off' ? 0.2 : 0.36;
     } else if (absSlip > 0.12) {
-      lateralGrip = (inp.throttle > 0 ? 0.56 : 0.92) * gripScale;
+      lateralGrip = (inp.throttle > 0 ? 0.7 : 1.4) * gripScale;
     } else if (Math.abs(inp.steer) > 0.2 && preSpeedKmh > 28) {
-      lateralGrip = (inp.throttle > 0 ? 0.78 : 1.25) * gripScale;
+      lateralGrip = (inp.throttle > 0 ? 1.6 : 2.4) * gripScale;
     }
 
     lateralSpeed *= Math.exp(-lateralGrip * dt);
 
     // Extra responsive whip kick when entering drift / initiating full spin
     if (inp.handbrake > 0 && Math.abs(inp.steer) > 0.1 && preSpeedKmh > 14) {
-      lateralSpeed += inp.steer * (this.assistMode === 'off' ? 16.5 : 12.5) * dt;
+      lateralSpeed += inp.steer * (this.assistMode === 'off' ? 12 : 9) * dt;
     } else if (absSlip > 0.15 && inp.throttle > 0 && inp.steer !== 0 && !isCounterSteering && preSpeedKmh > 20) {
-      lateralSpeed += inp.steer * (this.assistMode === 'off' ? 7.8 : this.assistMode === 'half' ? 6.4 : 5.2) * dt;
+      lateralSpeed += inp.steer * (this.assistMode === 'off' ? 5.5 : this.assistMode === 'half' ? 4.5 : 3.6) * dt;
     }
 
     lateralSpeed = THREE.MathUtils.clamp(lateralSpeed, -42.0, 42.0);
@@ -1064,8 +1064,8 @@ export class TrollveiEngine {
     this.carY = this.queryRes.position.y;
 
     // Suspension roll/pitch dynamics for tactile rally weight transfer (+X squats nose UP under throttle)
-    const targetRoll = THREE.MathUtils.clamp(-lateralSpeed * 0.011 - this.yawRate * 0.022, -0.14, 0.14);
-    const targetPitch = THREE.MathUtils.clamp(inp.throttle * 0.022 - inp.brake * 0.032, -0.055, 0.055);
+    const targetRoll = THREE.MathUtils.clamp(-lateralSpeed * 0.004 - this.yawRate * 0.008, -0.045, 0.045);
+    const targetPitch = THREE.MathUtils.clamp(inp.throttle * 0.01 - inp.brake * 0.016, -0.022, 0.022);
     this.bodyRoll = THREE.MathUtils.damp(this.bodyRoll, targetRoll, 9, dt);
     this.bodyPitch = THREE.MathUtils.damp(this.bodyPitch, targetPitch, 9, dt);
     this.wheelSpin += (forwardSpeed / 0.35) * dt;
@@ -1484,6 +1484,13 @@ export class TrollveiEngine {
         this.carZ + _fwd.z * 8.2,
       );
       const lambda = this.cameraMode === 'low' ? 11.0 : 8.2;
+      // Move the camera with the car first, so smoothing never leaves it behind at speed
+      if (this.phase === 'racing') {
+        this.camPos.x += this.vx * dt;
+        this.camPos.z += this.vz * dt;
+        this.camLookTarget.x += this.vx * dt;
+        this.camLookTarget.z += this.vz * dt;
+      }
       this.camPos.x = THREE.MathUtils.damp(this.camPos.x, _camDesired.x, lambda, dt);
       this.camPos.y = THREE.MathUtils.damp(this.camPos.y, _camDesired.y, lambda * 0.9, dt);
       this.camPos.z = THREE.MathUtils.damp(this.camPos.z, _camDesired.z, lambda, dt);
@@ -1500,7 +1507,7 @@ export class TrollveiEngine {
     this.camera.lookAt(this.camLookTarget);
 
     // Dynamic FOV sensation of speed up to ~280 km/h (avoid redundant projection matrix updates)
-    const targetFov = (this.cameraMode === 'hood' ? 68 : 60) + THREE.MathUtils.clamp((speedMs * 3.6) / 265, 0, 1) * 16;
+    const targetFov = (this.cameraMode === 'hood' ? 68 : 60) + THREE.MathUtils.clamp((speedMs * 3.6) / 265, 0, 1) * 8;
     if (Math.abs(this.camera.fov - targetFov) > 0.25) {
       this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 5.0, dt);
       this.camera.updateProjectionMatrix();
